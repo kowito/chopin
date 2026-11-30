@@ -237,6 +237,15 @@ jobs:
         id: new_version
         run: |
           CURRENT=${{ steps.current_version.outputs.version }}
+
+          # A version set by hand in Cargo.toml (no v$CURRENT tag yet) is
+          # released as is on push; otherwise apply the bump.
+          if [ "${{ github.event_name }}" == "push" ] && ! git rev-parse -q --verify "refs/tags/v$CURRENT" >/dev/null; then
+            echo "Releasing hand-set version $CURRENT"
+            echo "new_version=$CURRENT" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
           IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
           
           case "${{ steps.bump_type.outputs.type }}" in

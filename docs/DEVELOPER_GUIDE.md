@@ -334,7 +334,7 @@ Exposes `chopin_requests_total`, `chopin_active_connections`, `chopin_bytes_sent
 Enable the `logging` feature and call `.with_logging()` before `.serve()`:
 ```toml
 # Cargo.toml
-chopin-core = { version = "0.5.27", features = ["logging"] }
+chopin-core = { version = "0.6", features = ["logging"] }
 ```
 ```bash
 RUST_LOG=info cargo run
@@ -344,7 +344,7 @@ RUST_LOG=info cargo run
 Enable the `tls` feature to get in-worker rustls TLS 1.2/1.3 termination:
 ```toml
 # Cargo.toml
-chopin-core = { version = "0.5.27", features = ["tls"] }
+chopin-core = { version = "0.6", features = ["tls"] }
 ```
 ```rust
 Chopin::new()
