@@ -5,12 +5,12 @@
 //! **inline** — zero heap allocations per column.  Only values larger than
 //! 24 bytes (e.g. long text, bytea, jsonb) spill to the heap.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::codec::ColumnDesc;
 use crate::error::{PgError, PgResult};
 use crate::protocol::FormatCode;
-use crate::types::{FromSql, PgValue};
+use crate::types::{FromSql, PgValue, binary_is_text, oid};
 
 /// Maximum number of bytes stored inline (no heap allocation).
 /// 24 bytes covers: bool(1), i16(2), i32(4), i64(8), f32(4), f64(8),
@@ -61,14 +61,14 @@ impl CompactBytes {
 
 /// A row returned from a query. Contains column descriptions and raw data.
 ///
-/// Column descriptors are shared via `Rc` across all rows in a result set,
+/// Column descriptors are shared via `Arc` across all rows in a result set,
 /// avoiding expensive deep clones on every `DataRow` message.
 ///
-/// Column values use [`CompactBytes`] — values ≤ 24 bytes are stored inline
+/// Column values use `CompactBytes` — values ≤ 24 bytes are stored inline
 /// (no heap allocation), which covers all binary-format scalar types.
 #[derive(Debug)]
 pub struct Row {
-    columns: Rc<Vec<ColumnDesc>>,
+    columns: Arc<Vec<ColumnDesc>>,
     values: Vec<Option<CompactBytes>>,
 }
 
@@ -76,7 +76,7 @@ impl Row {
     /// Create a new row from shared column descriptions and raw column data.
     ///
     /// Small values (≤ 24 bytes) are stored inline with zero heap allocation.
-    pub fn new(columns: Rc<Vec<ColumnDesc>>, raw_values: Vec<Option<&[u8]>>) -> Self {
+    pub fn new(columns: Arc<Vec<ColumnDesc>>, raw_values: Vec<Option<&[u8]>>) -> Self {
         let values = raw_values
             .into_iter()
             .map(|v| v.map(CompactBytes::from_slice))
@@ -84,19 +84,44 @@ impl Row {
         Self { columns, values }
     }
 
+    /// Build a row directly from the body of a DataRow message.
+    ///
+    /// The body is parsed with bounds checks and must hold exactly one value
+    /// per column of `columns`; a malformed body is a protocol error.
+    pub fn from_data_row(columns: Arc<Vec<ColumnDesc>>, body: &[u8]) -> PgResult<Self> {
+        let mut values = Vec::with_capacity(columns.len());
+        crate::codec::for_each_data_row_value(body, Some(columns.len()), |v| {
+            values.push(v.map(CompactBytes::from_slice))
+        })?;
+        Ok(Self { columns, values })
+    }
+
+    /// Column descriptor and raw value at `index`, or an out-of-range error
+    /// (also when the row holds fewer values than columns).
+    fn raw(&self, index: usize) -> PgResult<(&ColumnDesc, Option<&[u8]>)> {
+        match (self.columns.get(index), self.values.get(index)) {
+            (Some(col), Some(value)) => Ok((col, value.as_ref().map(CompactBytes::as_slice))),
+            _ => Err(PgError::TypeConversion(format!(
+                "Column index {} out of range",
+                index
+            ))),
+        }
+    }
+
     /// Safely create a mock row for testing, bypassing wire protocols.
+    /// Names without a corresponding value are NULL.
     pub fn mock(names: &[&str], values: &[PgValue]) -> Self {
         let mut cols = Vec::new();
         let mut raw_values: Vec<Option<CompactBytes>> = Vec::new();
         for (i, name) in names.iter().enumerate() {
-            let (type_oid, data) = match &values[i] {
+            let (type_oid, data) = match values.get(i).unwrap_or(&PgValue::Null) {
                 PgValue::Null => (25, None), // default to text
                 PgValue::Int4(v) => (23, Some(v.to_string().into_bytes())),
                 PgValue::Int8(v) => (20, Some(v.to_string().into_bytes())),
                 PgValue::Text(s) => (25, Some(s.clone().into_bytes())),
                 PgValue::Bool(b) => (16, Some(if *b { b"t".to_vec() } else { b"f".to_vec() })),
                 // A complete map isn't necessary for a lightweight mock just matching basic fields
-                _ => (25, values[i].to_text_bytes()),
+                other => (25, other.to_text_bytes()),
             };
             cols.push(ColumnDesc {
                 name: name.to_string(),
@@ -110,7 +135,7 @@ impl Row {
             raw_values.push(data.map(|d| CompactBytes::from_slice(&d)));
         }
         Self {
-            columns: Rc::new(cols),
+            columns: Arc::new(cols),
             values: raw_values,
         }
     }
@@ -127,19 +152,12 @@ impl Row {
 
     /// Get a column value by index as a PgValue.
     pub fn get(&self, index: usize) -> PgResult<PgValue> {
-        if index >= self.columns.len() {
-            return Err(PgError::TypeConversion(format!(
-                "Column index {} out of range",
-                index
-            )));
-        }
-
-        let col = &self.columns[index];
-        match &self.values[index] {
+        let (col, value) = self.raw(index)?;
+        match value {
             None => Ok(PgValue::Null),
             Some(data) => match col.format_code {
-                FormatCode::Text => PgValue::from_text(col.type_oid, data.as_slice()),
-                FormatCode::Binary => PgValue::from_binary(col.type_oid, data.as_slice()),
+                FormatCode::Text => PgValue::from_text(col.type_oid, data),
+                FormatCode::Binary => PgValue::from_binary(col.type_oid, data),
             },
         }
     }
@@ -172,20 +190,38 @@ impl Row {
         T::from_sql(&value)
     }
 
-    /// Get a column as a string (text representation).
+    /// Get a column as a string slice of its text representation, without
+    /// copying.
+    ///
+    /// Works for every column received in text format (e.g. all columns of
+    /// [`query_simple`](crate::PgConnection::query_simple)) and for
+    /// string-like columns (`text`, `varchar`, `char(n)`, `name`, `json`,
+    /// `jsonb`) in binary format.  Any other binary-format column (e.g. an
+    /// `int4` from [`query`](crate::PgConnection::query)) is an error: use
+    /// [`get`](Self::get) or `get_typed::<String>` to convert it.
     pub fn get_str(&self, index: usize) -> PgResult<Option<&str>> {
-        if index >= self.columns.len() {
-            return Err(PgError::TypeConversion(format!(
-                "Column index {} out of range",
-                index
-            )));
-        }
-        match &self.values[index] {
-            None => Ok(None),
-            Some(data) => std::str::from_utf8(data.as_slice())
-                .map(Some)
-                .map_err(|_| PgError::TypeConversion("Invalid UTF-8".to_string())),
-        }
+        let (col, value) = self.raw(index)?;
+        let Some(data) = value else {
+            return Ok(None);
+        };
+        let text = match col.format_code {
+            FormatCode::Text => data,
+            FormatCode::Binary if binary_is_text(col.type_oid) => data,
+            // Binary jsonb is a version byte (1) followed by the JSON text.
+            FormatCode::Binary if col.type_oid == oid::JSONB && data.first() == Some(&1) => {
+                &data[1..]
+            }
+            FormatCode::Binary => {
+                return Err(PgError::TypeConversion(format!(
+                    "column {} (type OID {}) is in binary format and has no borrowed text \
+                     representation; use get() or get_typed::<String>()",
+                    index, col.type_oid
+                )));
+            }
+        };
+        std::str::from_utf8(text)
+            .map(Some)
+            .map_err(|_| PgError::TypeConversion("Invalid UTF-8".to_string()))
     }
 
     /// Get a column as i32.
@@ -194,6 +230,9 @@ impl Row {
             PgValue::Null => Ok(None),
             PgValue::Int4(v) => Ok(Some(v)),
             PgValue::Int2(v) => Ok(Some(v as i32)),
+            PgValue::Oid(v) => i32::try_from(v)
+                .map(Some)
+                .map_err(|_| PgError::TypeConversion(format!("OID {} does not fit in i32", v))),
             PgValue::Text(s) => s
                 .parse()
                 .map(Some)
@@ -209,6 +248,7 @@ impl Row {
             PgValue::Int8(v) => Ok(Some(v)),
             PgValue::Int4(v) => Ok(Some(v as i64)),
             PgValue::Int2(v) => Ok(Some(v as i64)),
+            PgValue::Oid(v) => Ok(Some(i64::from(v))),
             PgValue::Text(s) => s
                 .parse()
                 .map(Some)
@@ -310,7 +350,7 @@ mod tests {
     use crate::error::{PgError, PgResult};
     use crate::protocol::FormatCode;
     use crate::types::PgValue;
-    use std::rc::Rc;
+    use std::sync::Arc;
 
     // OID constants (text format values are parsed the same as DB text protocol)
     const OID_TEXT: u32 = 25;
@@ -332,7 +372,7 @@ mod tests {
     }
 
     fn make_row(cols: &[(&str, u32)], vals: &[Option<&[u8]>]) -> Row {
-        let descs = Rc::new(cols.iter().map(|(n, o)| col(n, *o)).collect::<Vec<_>>());
+        let descs = Arc::new(cols.iter().map(|(n, o)| col(n, *o)).collect::<Vec<_>>());
         Row::new(descs, vals.to_vec())
     }
 
@@ -350,7 +390,7 @@ mod tests {
 
     #[test]
     fn test_row_empty_columns() {
-        let row = Row::new(Rc::new(vec![]), vec![]);
+        let row = Row::new(Arc::new(vec![]), vec![]);
         assert_eq!(row.len(), 0);
         assert!(row.is_empty());
     }
@@ -592,46 +632,46 @@ mod tests {
         assert!(r.is_err());
     }
 
-    // ─── Rc sharing — performance characteristic ─────────────────────────────
+    // ─── Arc sharing — performance characteristic ─────────────────────────────
     // Verifies that column descriptors are NOT copied per row (O(1) sharing).
 
     #[test]
     fn test_rc_columns_shared_across_rows() {
-        let cols = Rc::new(vec![col("v", OID_INT4)]);
-        let initial_count = Rc::strong_count(&cols);
+        let cols = Arc::new(vec![col("v", OID_INT4)]);
+        let initial_count = Arc::strong_count(&cols);
 
-        let row1 = Row::new(Rc::clone(&cols), vec![Some(b"1")]);
-        let row2 = Row::new(Rc::clone(&cols), vec![Some(b"2")]);
-        let row3 = Row::new(Rc::clone(&cols), vec![Some(b"3")]);
+        let row1 = Row::new(Arc::clone(&cols), vec![Some(b"1")]);
+        let row2 = Row::new(Arc::clone(&cols), vec![Some(b"2")]);
+        let row3 = Row::new(Arc::clone(&cols), vec![Some(b"3")]);
 
         // cols + row1 + row2 + row3
-        assert_eq!(Rc::strong_count(&cols), initial_count + 3);
+        assert_eq!(Arc::strong_count(&cols), initial_count + 3);
 
         drop(row1);
-        assert_eq!(Rc::strong_count(&cols), initial_count + 2);
+        assert_eq!(Arc::strong_count(&cols), initial_count + 2);
 
         drop(row2);
         drop(row3);
-        assert_eq!(Rc::strong_count(&cols), initial_count);
+        assert_eq!(Arc::strong_count(&cols), initial_count);
     }
 
     #[test]
     fn test_rc_1000_rows_share_same_column_descriptor() {
         // Scalability: 1000 rows share one column vec — no deep copies
-        let cols = Rc::new(vec![col("id", OID_INT4), col("name", OID_TEXT)]);
+        let cols = Arc::new(vec![col("id", OID_INT4), col("name", OID_TEXT)]);
         let rows: Vec<Row> = (0..1000)
             .map(|i| {
                 let val = i.to_string();
                 // NOTE: raw bytes live in their own allocation per row, which is expected
-                Row::new(Rc::clone(&cols), vec![Some(val.as_bytes()), Some(b"x")])
+                Row::new(Arc::clone(&cols), vec![Some(val.as_bytes()), Some(b"x")])
             })
             .collect();
 
         // Only 1 + 1000 strong refs, NOT 1001 deep copies of the column vec
-        assert_eq!(Rc::strong_count(&cols), 1001);
+        assert_eq!(Arc::strong_count(&cols), 1001);
 
         drop(rows);
-        assert_eq!(Rc::strong_count(&cols), 1);
+        assert_eq!(Arc::strong_count(&cols), 1);
     }
 
     // ─── Multiple columns edge cases ─────────────────────────────────────────
@@ -659,5 +699,71 @@ mod tests {
         );
         assert!(matches!(row.get(0).unwrap(), PgValue::Int4(1)));
         assert!(matches!(row.get(2).unwrap(), PgValue::Bool(true)));
+    }
+
+    // ─── Robustness ───────────────────────────────────────────────────────────
+
+    fn binary_col(name: &str, type_oid: u32) -> ColumnDesc {
+        ColumnDesc {
+            format_code: FormatCode::Binary,
+            ..col(name, type_oid)
+        }
+    }
+
+    #[test]
+    fn test_get_with_fewer_values_than_columns_is_error() {
+        let cols = Arc::new(vec![col("a", OID_INT4), col("b", OID_INT4)]);
+        let row = Row::new(cols, vec![Some(b"1")]);
+        assert!(row.get(1).is_err());
+        assert!(row.get_str(1).is_err());
+        assert!(row.get(0).is_ok());
+    }
+
+    #[test]
+    fn test_from_data_row_checks_column_count_and_bounds() {
+        let cols = Arc::new(vec![binary_col("a", OID_INT4), col("b", OID_TEXT)]);
+        let mut body = 2i16.to_be_bytes().to_vec();
+        body.extend_from_slice(&4i32.to_be_bytes());
+        body.extend_from_slice(&42i32.to_be_bytes());
+        body.extend_from_slice(&(-1i32).to_be_bytes());
+        let row = Row::from_data_row(Arc::clone(&cols), &body).unwrap();
+        assert_eq!(row.get(0).unwrap(), PgValue::Int4(42));
+        assert_eq!(row.get(1).unwrap(), PgValue::Null);
+        // Wrong count, truncated value, every prefix: errors, no panic.
+        let one = Arc::new(vec![binary_col("a", OID_INT4)]);
+        assert!(Row::from_data_row(one, &body).is_err());
+        for end in 0..body.len() {
+            assert!(Row::from_data_row(Arc::clone(&cols), &body[..end]).is_err());
+        }
+    }
+
+    #[test]
+    fn test_get_str_rejects_binary_non_text_columns() {
+        let cols = Arc::new(vec![
+            binary_col("n", OID_INT4),
+            binary_col("t", OID_TEXT),
+            binary_col("j", 3802),
+            col("n_text", OID_INT4),
+        ]);
+        let mut body = 4i16.to_be_bytes().to_vec();
+        for v in [&42i32.to_be_bytes()[..], b"hi", b"\x01{\"a\": 1}", b"42"] {
+            body.extend_from_slice(&(v.len() as i32).to_be_bytes());
+            body.extend_from_slice(v);
+        }
+        let row = Row::from_data_row(cols, &body).unwrap();
+        // int4 42 used to come back as "\0\0\0*".
+        assert!(row.get_str(0).is_err());
+        assert_eq!(row.get_str(1).unwrap(), Some("hi"));
+        assert_eq!(row.get_str(2).unwrap(), Some("{\"a\": 1}"));
+        assert_eq!(row.get_str(3).unwrap(), Some("42"));
+        let s: String = row.get_typed(0).unwrap();
+        assert_eq!(s, "42");
+    }
+
+    #[test]
+    fn test_mock_with_missing_values_does_not_panic() {
+        let row = Row::mock(&["a", "b"], &[PgValue::Int4(1)]);
+        assert_eq!(row.len(), 2);
+        assert_eq!(row.get(1).unwrap(), PgValue::Null);
     }
 }

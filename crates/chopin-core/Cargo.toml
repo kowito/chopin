@@ -9,7 +9,10 @@ homepage.workspace = true
 description = "The extremely fast, zero-overhead HTTP engine for the Chopin framework."
 
 [features]
-default = ["catch-panic"]
+# `mimalloc` installs mimalloc as the process-wide global allocator. Disable
+# default features if your binary sets its own `#[global_allocator]`.
+default = ["catch-panic", "mimalloc"]
+mimalloc = ["dep:mimalloc"]
 catch-panic = []
 io-uring = []
 compression = ["dep:flate2"]
@@ -19,11 +22,14 @@ tls = ["dep:rustls", "dep:rustls-pemfile", "dep:webpki-roots"]
 [dependencies]
 arrayvec = "0.7"
 core_affinity = "0.8.3"
-ctrlc = "3.4.5"
+ctrlc = { version = "3.4.5", features = ["termination"] }
 flate2 = { version = "1", optional = true }
 kowito-json = { workspace = true }
+# Not used directly: constrains resolution so downstream builds get a
+# kowito-json-derive that matches kowito-json (see workspace Cargo.toml).
+kowito-json-derive = { workspace = true }
 libc = "0.2.180"
-mimalloc = { workspace = true }
+mimalloc = { workspace = true, optional = true }
 num_cpus = "1.17.0"
 serde = { workspace = true }
 serde_urlencoded = "0.7"
@@ -34,7 +40,7 @@ memchr = "2.8.0"
 httpdate = "1.0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"], optional = true }
-rustls = { version = "0.23", features = ["ring"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
 rustls-pemfile = { version = "2", optional = true }
 webpki-roots = { version = "0.26", optional = true }
 

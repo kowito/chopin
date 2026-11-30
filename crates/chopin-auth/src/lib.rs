@@ -44,9 +44,9 @@ pub mod revocation;
 pub mod standard_claims;
 
 pub use crypto::{PasswordHasher, hash_password, verify_password};
-pub use extractor::{Auth, ErrorHandler, init_jwt_manager, set_error_handler};
+pub use extractor::{Auth, ErrorHandler, bearer_token, init_jwt_manager, set_error_handler};
 pub use jwks::JwksProvider;
-pub use jwt::{AuthError, HasJti, JwtConfig, JwtManager};
+pub use jwt::{AuthError, DEFAULT_LEEWAY_SECS, HasJti, JwtConfig, JwtManager, REFRESH_TOKEN_TYP};
 pub use middleware::{Role, RoleCheck, ScopeCheck};
 pub use oauth::{AuthorizationUrl, TokenPair, code_challenge_s256, code_verifier, token_pair};
 pub use revocation::TokenBlacklist;

@@ -294,8 +294,18 @@ impl Response {
     ///
     /// The value may be a `&'static str`, `String`, or any integer type.
     /// Short values (≤ 64 bytes) are stored inline on the stack; longer
-    /// values fall back to heap allocation.
+    /// values fall back to heap allocation.  CR, LF and NUL in `String`
+    /// values are replaced with spaces (no header injection).
+    ///
+    /// Setting `Content-Type` replaces the response's default content type.
+    /// `Content-Length` and `Transfer-Encoding` are controlled by the server
+    /// and are not sent if set here.
     pub fn with_header(mut self, name: &'static str, value: impl IntoHeaderValue) -> Self {
+        if name.eq_ignore_ascii_case("content-type") {
+            // Replace the response's default Content-Type instead of sending
+            // two (an empty `content_type` means "taken from `headers`").
+            self.content_type = "";
+        }
         self.headers.add(name, value);
         self
     }
@@ -605,14 +615,13 @@ impl Response {
         }
 
         let mut encoder = GzEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::fast());
-        if encoder.write_all(raw).is_ok() {
-            if let Ok(compressed) = encoder.finish() {
-                if compressed.len() < raw.len() {
-                    self.body = Body::Bytes(compressed);
-                    self.headers.add("Content-Encoding", "gzip");
-                    self.headers.add("Vary", "Accept-Encoding");
-                }
-            }
+        if encoder.write_all(raw).is_ok()
+            && let Ok(compressed) = encoder.finish()
+            && compressed.len() < raw.len()
+        {
+            self.body = Body::Bytes(compressed);
+            self.headers.add("Content-Encoding", "gzip");
+            self.headers.add("Vary", "Accept-Encoding");
         }
         self
     }
@@ -843,22 +852,21 @@ pub struct Context<'a> {
 impl<'a> Context<'a> {
     /// Extract a URL path parameter by name, e.g. `:id` → `ctx.param("id")`.
     pub fn param(&self, key: &str) -> Option<&'a str> {
-        for i in 0..self.param_count as usize {
-            if self.params[i].0 == key {
-                return Some(self.params[i].1);
-            }
-        }
-        None
+        self.params
+            .iter()
+            .take(self.param_count as usize)
+            .find(|(name, _)| *name == key)
+            .map(|&(_, value)| value)
     }
 
     /// Retrieve a request header value by name (case-insensitive).
     pub fn header(&self, key: &str) -> Option<&'a str> {
-        for i in 0..self.req.header_count as usize {
-            if self.req.headers[i].0.eq_ignore_ascii_case(key) {
-                return Some(self.req.headers[i].1);
-            }
-        }
-        None
+        self.req
+            .headers
+            .iter()
+            .take(self.req.header_count as usize)
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|&(_, value)| value)
     }
 
     /// Parse the request body as a multipart/form-data stream.
@@ -866,13 +874,17 @@ impl<'a> Context<'a> {
     #[allow(clippy::collapsible_if)]
     pub fn multipart(&self) -> Option<crate::multipart::Multipart<'a>> {
         let ct = self.header("content-type")?;
-        if ct.starts_with("multipart/form-data") {
-            if let Some(idx) = ct.find("boundary=") {
-                let boundary = &ct[idx + 9..];
-                return Some(crate::multipart::Multipart::new(self.req.body, boundary));
-            }
+        let mime = ct.split(';').next().unwrap_or("").trim();
+        if !mime.eq_ignore_ascii_case("multipart/form-data") {
+            return None;
         }
-        None
+        // RFC 2046 §5.1.1: 1–70 characters, possibly quoted, possibly followed
+        // by other parameters.
+        let boundary = crate::multipart::header_param(ct, "boundary")?;
+        if boundary.is_empty() || boundary.len() > 70 {
+            return None;
+        }
+        Some(crate::multipart::Multipart::new(self.req.body, boundary))
     }
 
     /// Use the extractor pattern to parse typed data from the request
@@ -940,7 +952,7 @@ impl<'a> Context<'a> {
 
     /// Retrieve a clone of the per-thread state value of type `T`.
     ///
-    /// Returns `None` if no value of that type was stored via [`chopin_core::set_state`].
+    /// Returns `None` if no value of that type was stored via [`set_state`](crate::set_state).
     /// The idiomatic pattern is to call `set_state` inside `Chopin::with_worker_init`.
     ///
     /// For `Arc<T>` values this is an O(1) ref-count increment. For large structs,
@@ -982,6 +994,48 @@ impl<'a> Context<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ─── Context::multipart boundary handling ─────────────────────────────────
+
+    fn ctx_with<'a>(content_type: &'a str, body: &'a [u8]) -> Context<'a> {
+        let mut headers = [("", ""); MAX_HEADERS];
+        headers[0] = ("Content-Type", content_type);
+        Context {
+            req: Request {
+                method: Method::Post,
+                path: "/upload",
+                query: None,
+                headers,
+                header_count: 1,
+                body,
+            },
+            params: [("", ""); MAX_PARAMS],
+            param_count: 0,
+            peer_addr: [0; 16],
+        }
+    }
+
+    #[test]
+    fn test_multipart_boundary_quoted_and_with_params() {
+        let body = b"--xyz\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--xyz--";
+        for ct in [
+            "multipart/form-data; boundary=xyz",
+            "multipart/form-data; boundary=\"xyz\"",
+            "multipart/form-data; boundary=xyz; charset=utf-8",
+            "Multipart/Form-Data;BOUNDARY=xyz",
+        ] {
+            let ctx = ctx_with(ct, body);
+            let parts: Vec<_> = ctx.multipart().expect(ct).collect();
+            assert_eq!(parts.len(), 1, "{ct}");
+            assert_eq!(parts[0].as_ref().unwrap().name, Some("a"), "{ct}");
+        }
+        assert!(ctx_with("multipart/form-data", body).multipart().is_none());
+        assert!(
+            ctx_with("multipart/form-datax; boundary=xyz", body)
+                .multipart()
+                .is_none()
+        );
+    }
 
     // ─── Method::from_bytes ───────────────────────────────────────────────────
 

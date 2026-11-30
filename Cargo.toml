@@ -22,7 +22,12 @@ chopin-orm = { version = "0.5.34", path = "crates/chopin-orm" }
 chopin-macros = { version = "0.5.34", path = "crates/chopin-macros" }
 chopin-orm-macro = { version = "0.5.34", path = "crates/chopin-orm-macro" }
 chopin-cli = { version = "0.5.34", path = "crates/chopin-cli" }
-kowito-json = "0.2.18"
+# kowito-json and its derive crate must stay in lockstep. kowito-json 0.2.18/0.2.19
+# accept any kowito-json-derive >= 0.2.14, but derive 0.2.26 emits code that no
+# published kowito-json compiles against, so a fresh resolve (no Cargo.lock)
+# fails. Pin both exactly until a compatible pair is published upstream.
+kowito-json = "=0.2.18"
+kowito-json-derive = "=0.2.18"
 mimalloc = { version = "0.1", default-features = false }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.138"

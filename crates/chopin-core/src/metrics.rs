@@ -1,11 +1,13 @@
 //! Per-worker request/connection/bytes metrics with cache-line isolation.
 //!
 //! Each [`WorkerMetrics`] struct is `repr(C, align(64))` to prevent false sharing
-//! between worker threads.  Access the global registry via [`registry()`] to
-//! aggregate counters across all workers.
+//! between worker threads.  The server registers every worker's counters with
+//! [`register_global_metrics`] at startup.
 //!
-//! The built-in `/metrics` and `/health` handlers (added by [`Chopin::mount_all_routes`])
-//! use this module to produce a lightweight JSON snapshot.
+//! The built-in handlers aggregate them across workers:
+//! [`prometheus_metrics_handler`] (mounted by
+//! [`Chopin::with_metrics`](crate::Chopin::with_metrics)) and
+//! [`health_handler`] (mounted by [`Chopin::with_health`](crate::Chopin::with_health)).
 // src/metrics.rs
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};

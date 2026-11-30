@@ -186,6 +186,10 @@ impl PgError {
 /// Classify a SQLSTATE code.
 fn classify_sql_state(code: &str) -> ErrorClass {
     match code {
+        // Class 28 — Invalid Authorization (28000, 28P01 wrong password):
+        // retrying with the same credentials can only fail again (and may
+        // trip server-side lockouts), so never transient.
+        c if c.starts_with("28") => ErrorClass::Permanent,
         // Class 40 — Transaction Rollback (deadlock, serialization failure)
         c if c.starts_with("40") => ErrorClass::Transient,
         // Class 08 — Connection Exception
@@ -198,8 +202,6 @@ fn classify_sql_state(code: &str) -> ErrorClass {
         c if c.starts_with("42") => ErrorClass::Permanent,
         // Class 23 — Integrity Constraint Violation
         c if c.starts_with("23") => ErrorClass::Permanent,
-        // Class 28 — Invalid Authorization
-        c if c.starts_with("28") => ErrorClass::Permanent,
         // Default to permanent
         _ => ErrorClass::Permanent,
     }
@@ -432,6 +434,20 @@ mod tests {
     #[test]
     fn test_sqlstate_28000_invalid_authorization_permanent() {
         assert_eq!(server_err("28000").classify(), ErrorClass::Permanent);
+    }
+
+    #[test]
+    fn test_sqlstate_28p01_wrong_password_permanent_and_not_retried() {
+        let e = server_err("28P01");
+        assert_eq!(e.classify(), ErrorClass::Permanent);
+        assert!(!e.is_transient());
+        let mut calls = 0;
+        let res: PgResult<()> = retry(5, || {
+            calls += 1;
+            Err(server_err("28P01"))
+        });
+        assert!(res.is_err());
+        assert_eq!(calls, 1, "authentication failures must not be retried");
     }
 
     #[test]

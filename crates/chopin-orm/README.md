@@ -14,16 +14,18 @@
 
 - **Derive macro** — `#[derive(Model)]` generates `FromRow`, column enum, and full CRUD methods
 - **Type-safe column DSL** — `UserColumn::name.eq("Alice")` instead of raw strings
+- **Quoted identifiers** — every generated table/column name is double-quoted, so reserved words (`order`, `user`, `group`) and raw identifiers (`r#type`) just work
 - **Relationships** — `has_many` / `belongs_to` with lazy loading and JOIN support
 - **Auto-migration** — `sync_schema()` diffs and migrates table columns automatically
 - **Pagination** — `.paginate(page_size).page(n).fetch()` returns `Page<M>` with total counts
+- **Safe ordering** — `.order_by_col(UserColumn::name, Order::Asc)` and the whitelisted `.order_by_column("name", order)?` for user-supplied sort keys
 - **ActiveModel** — partial updates tracking only changed fields
 - **Validation** — `Validate` trait with default pass-through; implement custom rules
 - **Upsert** — INSERT ... ON CONFLICT UPDATE for idempotent writes
 - **Aggregations** — `.count()`, `ColumnTrait::sum()`, `.max()`, `.min()` with GROUP BY / HAVING
 - **Mock executor** — `MockExecutor` + `mock_row!` for unit testing without a database
 - **Logged executor** — `LoggedExecutor` wraps any executor for SQL tracing
-- **Migration system** — `MigrationManager` with `up`/`down` for production schema management
+- **Migration system** — `MigrationManager` with `up`/`down`/`down_steps`: one transaction per migration, advisory-locked against concurrent runs
 
 ## 🛠️ Quick Start
 
@@ -112,9 +114,10 @@ impl Validate for Post {}
 
 // Lazy loading
 let posts = user.fetch_posts(&mut pool)?;        // has_many
-let author = post.fetch_user_id(&mut pool)?;      // belongs_to
+let author = post.fetch_user(&mut pool)?;         // belongs_to (field `user_id` → `fetch_user`)
 
-// JOIN queries
+// JOIN queries (the select list is qualified with the model's table, and the
+// foreign key references the parent's actual primary key column)
 let users_with_posts = User::find()
     .join_child::<Post>()
     .all(&mut pool)?;
@@ -128,7 +131,7 @@ use chopin_orm::ActiveModel;
 let user = User::find().filter(UserColumn::id.eq(1)).one(&mut pool)?.unwrap();
 let mut active = ActiveModel::from_model(user);
 active.set("name", "New Name");
-active.save(&mut pool)?;  // UPDATE users SET name = $1 WHERE id = $2
+active.save(&mut pool)?;  // UPDATE "users" SET "name" = $1 WHERE "id" = $2 RETURNING ...
 ```
 
 ## 📄 Pagination
@@ -136,13 +139,17 @@ active.save(&mut pool)?;  // UPDATE users SET name = $1 WHERE id = $2
 ```rust
 let page = User::find()
     .filter(UserColumn::age.gt(18))
-    .order_by("name ASC")
-    .paginate(20)        // 20 items per page
-    .page(1)             // page 1
+    .order_by_col(UserColumn::name, Order::Asc)
+    .paginate(20)        // 20 items per page (0 is rejected with an error)
+    .page(1)             // 1-indexed; page 0 is treated as page 1
     .fetch(&mut pool)?;
 
 println!("Page {}/{}, {} items", page.page, page.total_pages, page.items.len());
 ```
+
+The total comes from `SELECT COUNT(*) FROM (<query>) AS t`: filters, joins,
+`GROUP BY` and `HAVING` are respected while `ORDER BY`, `LIMIT` and `OFFSET`
+are ignored (the same holds for `QueryBuilder::count`).
 
 ## 🧪 Testing with MockExecutor
 
@@ -157,5 +164,75 @@ mock.push_result(vec![
 
 let users = User::find().all(&mut mock)?;
 assert_eq!(users.len(), 1);
-assert_eq!(mock.executed_queries[0].0, "SELECT id, name, email, age FROM users");
+assert_eq!(mock.executed_queries[0].0, r#"SELECT "id", "name", "email", "age" FROM "users""#);
+assert!(mock.executed_params[0].is_empty()); // bound values are recorded too
 ```
+
+Every statement passed to `MockExecutor` is checked: its `$n` placeholders must be
+exactly `$1..$n` for the parameters supplied, otherwise the call returns an error.
+
+## 🏷️ Identifiers, keys and column types
+
+- **Quoting.** Table and column names are emitted as quoted identifiers
+  (`"user"."order"`). Quoted names are **case-sensitive** in PostgreSQL:
+  `#[model(table_name = "Users")]` now refers to a table literally named
+  `Users`, not `users`. Default table names stay lowercase (`User` → `users`).
+  A `.` in `table_name` separates the schema (`"app.users"` → `"app"."users"`).
+- **Raw identifiers.** `pub r#type: String` maps to the column `type`.
+- **Primary keys.** A single integer primary key is database-generated
+  (`SERIAL`/`BIGSERIAL`) unless you write
+  `#[model(primary_key, generated = false)]` for a natural key. Composite keys
+  (`#[model(primary_key)]` on several fields) are never generated.
+- **Upsert.** If a generated primary key still holds `0`, `upsert()` inserts a
+  new row and lets the database assign the key; otherwise it runs
+  `INSERT … ON CONFLICT (pk) DO UPDATE`. Generated non-key columns are never
+  written. Upserting an explicit key that does not exist inserts it without
+  advancing the sequence.
+- **Types.** `i16`, `i32`, `i64`, `f32`, `f64`, `bool`, `String`, `Vec<u8>`
+  (`BYTEA`), `Vec<i16|i32|i64|f32|f64|bool|String>` (arrays), `NaiveDateTime`
+  (feature `chrono`), `Decimal` (feature `decimal`), `IpAddr`, and `Option<T>`
+  of these. Any other type is a compile error unless the field has
+  `#[model(sql_type = "...")]` and the type implements `ToSql` +
+  `ExtractValue`. Unknown or malformed `#[model(...)]` attributes are compile
+  errors too.
+
+## 🛡️ Raw SQL vs. typed methods
+
+`Condition::new(...)`, `order_by(&str)`, `group_by(&str)` and `join(&str)`
+insert their text **verbatim** — never build them from user input. Use the typed
+methods instead:
+
+```rust
+use chopin_orm::builder::{ColumnTrait, Order};
+
+// ?sort=name&dir=desc — the column name is checked against the model
+let order: Order = params.dir.parse()?;
+let users = User::find()
+    .filter(UserColumn::name.contains(&params.q)) // LIKE '%…%' with % and _ escaped
+    .order_by_column(&params.sort, order)?
+    .group_by_col(UserColumn::age)
+    .all(&mut pool)?;
+
+// manual patterns: chopin_orm::escape_like(user_input)
+```
+
+In raw conditions, values are always bind parameters: write `{}` per value, or
+`$1..$n` to refer to the condition's own values. The builder renumbers them
+across conditions and never touches text inside string literals.
+`is_in(vec![])` yields `FALSE` and `not_in(vec![])` yields `TRUE`.
+
+## 🚚 Migrations
+
+```rust
+use chopin_orm::migrations::{Migration, MigrationManager};
+
+MigrationManager::up(&mut pool, &migrations)?;            // apply pending
+MigrationManager::down_steps(&mut pool, &migrations, 1)?; // revert the last one
+MigrationManager::down(&mut pool, &migrations)?;          // revert all
+```
+
+Each migration runs in a transaction together with its `__chopin_migrations`
+ledger row (a savepoint when the executor is already in a transaction), and the
+whole run holds a PostgreSQL advisory lock, so concurrently starting instances
+apply each migration once. Return `false` from `Migration::transactional()` for
+statements such as `CREATE INDEX CONCURRENTLY`.

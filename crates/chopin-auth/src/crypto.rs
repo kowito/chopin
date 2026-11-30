@@ -116,6 +116,19 @@ pub fn verify_password(password: &[u8], hash: &str) -> ChopinResult<bool> {
     PasswordHasher::interactive().verify(password, hash)
 }
 
+/// Fill `buf` from the OS CSPRNG (portable: Unix, Windows, ...).
+pub(crate) fn fill_random(buf: &mut [u8]) {
+    use argon2::password_hash::rand_core::RngCore;
+    OsRng.fill_bytes(buf);
+}
+
+/// `n` random bytes from the OS CSPRNG, lowercase-hex encoded.
+pub(crate) fn random_hex(n: usize) -> String {
+    let mut buf = vec![0u8; n];
+    fill_random(&mut buf);
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

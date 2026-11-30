@@ -23,7 +23,8 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use crate::jwt::{AuthError, JwtConfig, JwtManager};
+use crate::jwt::{AuthError, JwtConfig, JwtManager, default_validation};
+use crate::revocation::TokenBlacklist;
 
 // ── JWK types ────────────────────────────────────────────────────────────────
 
@@ -170,6 +171,16 @@ fn parse_jwk(jwk: &Jwk) -> Result<ParsedKey, AuthError> {
 #[derive(Clone)]
 pub struct JwksProvider {
     inner: Arc<RwLock<JwksInner>>,
+    settings: Arc<JwksSettings>,
+}
+
+/// Validation settings applied to every token, whichever key verifies it.
+#[derive(Clone, Default)]
+struct JwksSettings {
+    issuers: Option<Vec<String>>,
+    audiences: Option<Vec<String>>,
+    leeway: Option<u64>,
+    blacklist: Option<TokenBlacklist>,
 }
 
 struct JwksInner {
@@ -191,7 +202,53 @@ impl JwksProvider {
         let inner = Self::build_inner(&jwk_set)?;
         Ok(Self {
             inner: Arc::new(RwLock::new(inner)),
+            settings: Arc::default(),
         })
+    }
+
+    /// Require the `iss` claim to be one of `issuers` (e.g. your IdP's
+    /// issuer URL).  Strongly recommended: a JWKS endpoint is often shared by
+    /// many tenants/applications.
+    pub fn with_issuer(mut self, issuers: &[&str]) -> Self {
+        Arc::make_mut(&mut self.settings).issuers =
+            Some(issuers.iter().map(|s| s.to_string()).collect());
+        self
+    }
+
+    /// Require the `aud` claim to contain one of `audiences` (your API's
+    /// identifier / client ID).  Without it, tokens that carry an `aud` claim
+    /// are rejected, and tokens without one are accepted for any audience.
+    pub fn with_audience(mut self, audiences: &[&str]) -> Self {
+        Arc::make_mut(&mut self.settings).audiences =
+            Some(audiences.iter().map(|s| s.to_string()).collect());
+        self
+    }
+
+    /// Override the clock-skew leeway (default
+    /// [`crate::jwt::DEFAULT_LEEWAY_SECS`]).
+    pub fn with_leeway(mut self, secs: u64) -> Self {
+        Arc::make_mut(&mut self.settings).leeway = Some(secs);
+        self
+    }
+
+    /// Reject tokens whose `jti` has been revoked in `blacklist`.
+    pub fn with_blacklist(mut self, blacklist: TokenBlacklist) -> Self {
+        Arc::make_mut(&mut self.settings).blacklist = Some(blacklist);
+        self
+    }
+
+    fn validation(&self, alg: Algorithm) -> Validation {
+        let mut v = default_validation(alg);
+        if let Some(iss) = &self.settings.issuers {
+            v.set_issuer(iss);
+        }
+        if let Some(aud) = &self.settings.audiences {
+            v.set_audience(aud);
+        }
+        if let Some(leeway) = self.settings.leeway {
+            v.leeway = leeway;
+        }
+        v
     }
 
     /// Replace the cached keys with a freshly-fetched JWKS set.
@@ -217,14 +274,15 @@ impl JwksProvider {
     pub fn manager_for_kid(&self, kid: &str) -> Option<JwtManager> {
         let guard = self.inner.read().ok()?;
         let (dk, alg) = guard.keys.get(kid)?;
-        let mut validation = Validation::new(*alg);
-        validation.validate_exp = true;
-        validation.leeway = 60;
-        Some(JwtManager::with_config(JwtConfig {
+        let manager = JwtManager::with_config(JwtConfig {
             decoding_key: dk.clone(),
             encoding_key: None,
-            validation,
-        }))
+            validation: self.validation(*alg),
+        });
+        Some(match &self.settings.blacklist {
+            Some(bl) => manager.with_blacklist(bl.clone()),
+            None => manager,
+        })
     }
 
     /// Decode a JWT by first extracting the `kid` from the token header,
@@ -254,15 +312,19 @@ impl JwksProvider {
             ))?
         };
 
-        let mut validation = Validation::new(*alg);
-        validation.validate_exp = true;
-        validation.leeway = 60;
-
+        let validation = self.validation(*alg);
         let token_data =
             jsonwebtoken::decode::<T>(token, dk, &validation).map_err(|e| match e.kind() {
                 jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthError::Expired,
                 _ => AuthError::InvalidToken(e.to_string()),
             })?;
+
+        if let Some(bl) = &self.settings.blacklist
+            && let Some(jti) = crate::jwt::HasJti::jti(&token_data.claims)
+            && bl.contains(jti)
+        {
+            return Err(AuthError::Revoked);
+        }
 
         Ok(token_data.claims)
     }
@@ -313,8 +375,10 @@ fn extract_kid_from_header(token: &str) -> Option<String> {
 
 /// Decode base64url (no padding) to bytes.
 fn base64url_decode(input: &str) -> Option<Vec<u8>> {
-    const TABLE: [u8; 128] = {
-        let mut t = [255u8; 128];
+    // 256 entries so any byte (including non-ASCII) is a valid index; every
+    // byte outside the alphabet maps to 255 (invalid).
+    const TABLE: [u8; 256] = {
+        let mut t = [255u8; 256];
         let mut i = 0u8;
         // A-Z
         while i < 26 {
@@ -470,6 +534,9 @@ mod tests {
     fn test_base64url_decode() {
         // Standard base64url decoding
         assert_eq!(base64url_decode("SGVsbG8").unwrap(), b"Hello");
+        // Non-ASCII input must be rejected, not index out of bounds.
+        assert_eq!(base64url_decode("é"), None);
+        assert_eq!(base64url_decode("SGVsbG\u{ff}8"), None);
         assert_eq!(base64url_decode("SGVsbG8gV29ybGQ").unwrap(), b"Hello World");
     }
 

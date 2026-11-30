@@ -3,6 +3,23 @@ use chopin_orm::builder::ColumnTrait;
 use chopin_pg::types::ToParam;
 use chopin_pg::{PgConfig, PgPool};
 
+/// Connection settings for the test database, from `PG_HOST`, `PG_PORT`,
+/// `PG_USER`, `PG_PASSWORD`, `PG_DATABASE` (as set in CI); defaults to a local
+/// `chopin:chopin@localhost:5432/postgres` server.
+fn test_config() -> PgConfig {
+    let var = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+    let port = var("PG_PORT", "5432")
+        .parse()
+        .expect("PG_PORT must be a port number");
+    PgConfig::new(
+        &var("PG_HOST", "localhost"),
+        port,
+        &var("PG_USER", "chopin"),
+        &var("PG_PASSWORD", "chopin"),
+        &var("PG_DATABASE", "postgres"),
+    )
+}
+
 #[derive(Model, Debug, Clone, PartialEq)]
 #[model(table_name = "orm_users")]
 pub struct User {
@@ -16,7 +33,7 @@ impl chopin_orm::Validate for User {}
 
 #[test]
 fn test_orm_crud() {
-    let config = PgConfig::from_url("postgres://chopin:chopin@127.0.0.1:5432/postgres").unwrap();
+    let config = test_config();
     let mut pool = PgPool::connect(config, 1).unwrap();
 
     {
@@ -104,7 +121,7 @@ impl chopin_orm::Validate for AllTypesModel {}
 
 #[test]
 fn test_exhaustive_types() {
-    let config = PgConfig::from_url("postgres://chopin:chopin@127.0.0.1:5432/postgres").unwrap();
+    let config = test_config();
     let mut pool = PgPool::connect(config, 1).unwrap();
 
     {
@@ -180,7 +197,7 @@ impl chopin_orm::Validate for TxModel {}
 
 #[test]
 fn test_transactions() {
-    let config = PgConfig::from_url("postgres://chopin:chopin@127.0.0.1:5432/postgres").unwrap();
+    let config = test_config();
     let mut pool = PgPool::connect(config, 1).unwrap();
 
     {
@@ -247,7 +264,7 @@ impl chopin_orm::Validate for AdvModel {}
 
 #[test]
 fn test_advanced_queries() {
-    let config = PgConfig::from_url("postgres://chopin:chopin@127.0.0.1:5432/postgres").unwrap();
+    let config = test_config();
     let mut pool = PgPool::connect(config, 1).unwrap();
 
     {
@@ -314,7 +331,7 @@ fn test_advanced_queries() {
 
 #[test]
 fn test_active_model_partial_update() {
-    let config = PgConfig::from_url("postgres://chopin:chopin@127.0.0.1:5432/postgres").unwrap();
+    let config = test_config();
     let mut pool = PgPool::connect(config, 1).unwrap();
 
     {
@@ -387,16 +404,16 @@ impl chopin_orm::Validate for IntrospectionTest {}
 
 #[test]
 fn test_schema_introspection() {
-    let config = PgConfig::from_url("postgres://chopin:chopin@127.0.0.1:5432/postgres").unwrap();
+    let config = test_config();
     let mut pool = PgPool::connect(config, 1).unwrap();
 
     let stmt = IntrospectionTest::create_table_stmt();
     println!("Generated CREATE TABLE stmt:\n{}", stmt);
 
-    assert!(stmt.contains("CREATE TABLE IF NOT EXISTS orm_introspection_test"));
-    assert!(stmt.contains("id SERIAL PRIMARY KEY"));
-    assert!(stmt.contains("title TEXT NOT NULL"));
-    assert!(stmt.contains("body TEXT")); // Optional, so no NOT NULL
+    assert!(stmt.contains(r#"CREATE TABLE IF NOT EXISTS "orm_introspection_test""#));
+    assert!(stmt.contains(r#""id" SERIAL PRIMARY KEY"#));
+    assert!(stmt.contains(r#""title" TEXT NOT NULL"#));
+    assert!(stmt.contains(r#""body" TEXT"#) && !stmt.contains(r#""body" TEXT NOT NULL"#)); // Optional, so no NOT NULL
 
     {
         let mut conn = pool.get().unwrap();
@@ -433,7 +450,7 @@ impl chopin_orm::Validate for AggTest {}
 
 #[test]
 fn test_aggregations() {
-    let config = PgConfig::from_url("postgres://chopin:chopin@127.0.0.1:5432/postgres").unwrap();
+    let config = test_config();
     let mut pool = PgPool::connect(config, 1).unwrap();
 
     {
@@ -531,7 +548,7 @@ impl chopin_orm::Validate for RelPost {}
 
 #[test]
 fn test_relationships() {
-    let config = PgConfig::from_url("postgres://chopin:chopin@127.0.0.1:5432/postgres").unwrap();
+    let config = test_config();
     let mut pool = PgPool::connect(config, 1).unwrap();
 
     {
@@ -546,7 +563,7 @@ fn test_relationships() {
     println!("Author STMT:\n{}", author_stmt);
     println!("Post STMT:\n{}", post_stmt);
 
-    assert!(post_stmt.contains("FOREIGN KEY (author_id) REFERENCES orm_authors (id)"));
+    assert!(post_stmt.contains(r#"FOREIGN KEY ("author_id") REFERENCES "orm_authors" ("id")"#));
 
     Author::create_table(&mut pool).unwrap();
     RelPost::create_table(&mut pool).unwrap();
@@ -621,7 +638,7 @@ impl chopin_orm::Validate for AutoMigrateV2 {}
 
 #[test]
 fn test_auto_migrate_and_partial_updates() {
-    let config = PgConfig::from_url("postgres://chopin:chopin@127.0.0.1:5432/postgres").unwrap();
+    let config = test_config();
     let mut pool = PgPool::connect(config, 1).unwrap();
 
     {
@@ -667,4 +684,779 @@ fn test_auto_migrate_and_partial_updates() {
     let final_check = AutoMigrateV2::find().one(&mut pool).unwrap().unwrap();
     assert_eq!(final_check.age, Some(42));
     assert_eq!(final_check.name, "V1 Item");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Regression tests: identifier quoting, placeholders, pagination, primary
+// keys, joins, migrations.
+// ═══════════════════════════════════════════════════════════════════════════
+
+use chopin_orm::builder::Order;
+use chopin_orm::migrations::{Migration, MigrationManager};
+use chopin_orm::{Executor, OrmResult, ToSql};
+
+fn exec(pool: &mut PgPool, sql: &str) {
+    pool.get()
+        .unwrap()
+        .execute(sql, &[])
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+#[derive(Model, Debug, Clone, PartialEq)]
+#[model(table_name = "user")]
+pub struct ReservedItem {
+    #[model(primary_key)]
+    pub id: i32,
+    pub order: i32,
+    pub user: String,
+    pub r#type: String,
+    pub group: Option<String>,
+}
+impl chopin_orm::Validate for ReservedItem {}
+
+#[test]
+fn test_reserved_word_identifiers_full_crud() {
+    let mut pool = PgPool::connect(test_config(), 2).unwrap();
+    exec(&mut pool, r#"DROP TABLE IF EXISTS "user""#);
+
+    let stmt = ReservedItem::create_table_stmt();
+    assert!(stmt.contains(r#""type" TEXT NOT NULL"#), "{stmt}");
+    assert!(!stmt.contains("r#type"), "{stmt}");
+    ReservedItem::sync_schema(&mut pool).unwrap();
+    // A second sync sees every (reserved-word) column and adds nothing.
+    ReservedItem::sync_schema(&mut pool).unwrap();
+
+    let mut a = ReservedItem {
+        id: 0,
+        order: 1,
+        user: "alice".into(),
+        r#type: "admin".into(),
+        group: None,
+    };
+    a.insert(&mut pool).unwrap();
+    assert!(a.id > 0);
+    let mut b = ReservedItem {
+        id: 0,
+        order: 2,
+        user: "bob".into(),
+        r#type: "guest".into(),
+        group: Some("g1".into()),
+    };
+    b.insert(&mut pool).unwrap();
+
+    let found = ReservedItem::find()
+        .filter(ReservedItemColumn::order.eq(1))
+        .filter(ReservedItemColumn::r#type.eq("admin"))
+        .filter(ReservedItemColumn::user.eq("alice"))
+        .filter(ReservedItemColumn::group.is_null())
+        .one(&mut pool)
+        .unwrap()
+        .expect("alice");
+    assert_eq!(found, a);
+
+    let ordered = ReservedItem::find()
+        .order_by_col(ReservedItemColumn::order, Order::Desc)
+        .all(&mut pool)
+        .unwrap();
+    assert_eq!(ordered, vec![b.clone(), a.clone()]);
+
+    a.order = 10;
+    a.group = Some("g2".into());
+    a.update(&mut pool).unwrap();
+    let mut changed = a.clone();
+    changed.r#type = "owner".into();
+    let returned = changed.update_columns(&mut pool, &["type"]).unwrap();
+    assert_eq!(returned.r#type, "owner");
+    assert_eq!(returned.order, 10);
+
+    let mut am: chopin_orm::ActiveModel<ReservedItem> = returned.clone().into();
+    am.set("group", "g3".to_string());
+    am.save(&mut pool).unwrap();
+    assert_eq!(am.inner.group.as_deref(), Some("g3"));
+
+    let mut up = am.inner.clone();
+    up.user = "alice2".into();
+    up.upsert(&mut pool).unwrap();
+
+    let page = ReservedItem::find()
+        .filter(ReservedItemColumn::group.is_not_null())
+        .order_by_col(ReservedItemColumn::user, Order::Asc)
+        .paginate(1)
+        .page(2)
+        .fetch(&mut pool)
+        .unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].user, "bob");
+
+    let mut batch = vec![ReservedItem {
+        id: 0,
+        order: 3,
+        user: "carol".into(),
+        r#type: "x".into(),
+        group: None,
+    }];
+    chopin_orm::batch_insert(&mut batch, &mut pool).unwrap();
+    assert!(batch[0].id > 0);
+
+    b.delete(&mut pool).unwrap();
+    let rest = ReservedItem::find()
+        .order_by_col(ReservedItemColumn::id, Order::Asc)
+        .all(&mut pool)
+        .unwrap();
+    assert_eq!(rest.len(), 2);
+    assert_eq!(rest[0].user, "alice2");
+    assert_eq!(rest[0].group.as_deref(), Some("g3"));
+    assert_eq!(rest[1].user, "carol");
+    exec(&mut pool, r#"DROP TABLE "user""#);
+}
+
+#[derive(Model, Debug, Clone, PartialEq)]
+#[model(table_name = "orm_sync_reserved")]
+pub struct SyncReservedV1 {
+    #[model(primary_key)]
+    pub id: i32,
+    pub name: String,
+}
+impl chopin_orm::Validate for SyncReservedV1 {}
+
+#[derive(Model, Debug, Clone, PartialEq)]
+#[model(table_name = "orm_sync_reserved")]
+pub struct SyncReservedV2 {
+    #[model(primary_key)]
+    pub id: i32,
+    pub name: String,
+    pub group: Option<String>,
+    pub r#type: Option<i32>,
+}
+impl chopin_orm::Validate for SyncReservedV2 {}
+
+#[test]
+fn test_sync_schema_adds_reserved_word_columns() {
+    let mut pool = PgPool::connect(test_config(), 1).unwrap();
+    exec(&mut pool, "DROP TABLE IF EXISTS orm_sync_reserved");
+    SyncReservedV1::sync_schema(&mut pool).unwrap();
+    SyncReservedV2::sync_schema(&mut pool).unwrap();
+    let mut v = SyncReservedV2 {
+        id: 0,
+        name: "n".into(),
+        group: Some("g".into()),
+        r#type: Some(3),
+    };
+    v.insert(&mut pool).unwrap();
+    let back = SyncReservedV2::find().one(&mut pool).unwrap().unwrap();
+    assert_eq!(back, v);
+}
+
+// ─── Primary keys ───────────────────────────────────────────────────────────
+
+#[derive(Model, Debug, Clone, PartialEq)]
+#[model(table_name = "orm_user_roles")]
+pub struct UserRole {
+    #[model(primary_key)]
+    pub user_id: i32,
+    #[model(primary_key)]
+    pub role_id: i64,
+    pub note: String,
+}
+impl chopin_orm::Validate for UserRole {}
+
+#[test]
+fn test_composite_primary_key() {
+    assert!(UserRole::generated_columns().is_empty());
+    let stmt = UserRole::create_table_stmt();
+    assert!(!stmt.contains("SERIAL"), "{stmt}");
+    assert!(
+        stmt.contains(r#"PRIMARY KEY ("user_id", "role_id")"#),
+        "{stmt}"
+    );
+
+    let mut pool = PgPool::connect(test_config(), 1).unwrap();
+    exec(&mut pool, "DROP TABLE IF EXISTS orm_user_roles");
+    UserRole::create_table(&mut pool).unwrap();
+
+    let mut r1 = UserRole {
+        user_id: 1,
+        role_id: 2,
+        note: "a".into(),
+    };
+    r1.insert(&mut pool).unwrap();
+    let mut r2 = UserRole {
+        user_id: 1,
+        role_id: 3,
+        note: "b".into(),
+    };
+    r2.insert(&mut pool).unwrap();
+    assert_eq!((r1.user_id, r1.role_id), (1, 2));
+
+    let mut r1b = UserRole {
+        note: "a2".into(),
+        ..r1.clone()
+    };
+    r1b.upsert(&mut pool).unwrap();
+    r2.note = "b2".into();
+    r2.update(&mut pool).unwrap();
+
+    let all = UserRole::find()
+        .order_by_col(UserRoleColumn::role_id, Order::Asc)
+        .all(&mut pool)
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].note, "a2");
+    assert_eq!(all[1].note, "b2");
+
+    r1.delete(&mut pool).unwrap();
+    assert_eq!(UserRole::find().count(&mut pool).unwrap(), 1);
+}
+
+#[derive(Model, Debug, Clone, PartialEq)]
+#[model(table_name = "orm_countries")]
+pub struct Country {
+    #[model(primary_key, generated = false)]
+    pub code: i32,
+    pub name: String,
+}
+impl chopin_orm::Validate for Country {}
+
+#[test]
+fn test_natural_integer_primary_key() {
+    assert!(Country::generated_columns().is_empty());
+    let mut pool = PgPool::connect(test_config(), 1).unwrap();
+    exec(&mut pool, "DROP TABLE IF EXISTS orm_countries");
+    Country::create_table(&mut pool).unwrap();
+
+    let mut us = Country {
+        code: 840,
+        name: "US".into(),
+    };
+    us.insert(&mut pool).unwrap();
+    let mut zero = Country {
+        code: 0,
+        name: "zero".into(),
+    };
+    // 0 is a legitimate natural key: upsert must send it, not treat it as "new".
+    zero.upsert(&mut pool).unwrap();
+    let mut us2 = Country {
+        code: 840,
+        name: "United States".into(),
+    };
+    us2.upsert(&mut pool).unwrap();
+
+    let all = Country::find()
+        .order_by_col(CountryColumn::code, Order::Asc)
+        .all(&mut pool)
+        .unwrap();
+    assert_eq!(
+        all,
+        vec![
+            zero.clone(),
+            Country {
+                code: 840,
+                name: "United States".into()
+            }
+        ]
+    );
+}
+
+#[derive(Model, Debug, Clone, PartialEq)]
+#[model(table_name = "orm_upsert_gen")]
+pub struct UpsertGen {
+    #[model(primary_key)]
+    pub id: i32,
+    pub name: String,
+}
+impl chopin_orm::Validate for UpsertGen {}
+
+#[test]
+fn test_upsert_new_rows_get_generated_keys() {
+    let mut pool = PgPool::connect(test_config(), 1).unwrap();
+    exec(&mut pool, "DROP TABLE IF EXISTS orm_upsert_gen");
+    UpsertGen::create_table(&mut pool).unwrap();
+
+    let mut a = UpsertGen {
+        id: 0,
+        name: "a".into(),
+    };
+    a.upsert(&mut pool).unwrap();
+    let mut b = UpsertGen {
+        id: 0,
+        name: "b".into(),
+    };
+    b.upsert(&mut pool).unwrap();
+    assert!(a.id > 0 && b.id > 0 && a.id != b.id);
+
+    a.name = "a2".into();
+    a.upsert(&mut pool).unwrap();
+
+    let all = UpsertGen::find()
+        .order_by_col(UpsertGenColumn::id, Order::Asc)
+        .all(&mut pool)
+        .unwrap();
+    assert_eq!(all, vec![a, b]);
+}
+
+// ─── Placeholders, IN lists, LIKE, pagination ───────────────────────────────
+
+#[derive(Model, Debug, Clone, PartialEq)]
+#[model(table_name = "orm_page_test")]
+pub struct PageItem {
+    #[model(primary_key)]
+    pub id: i32,
+    pub name: String,
+    pub bucket: i32,
+}
+impl chopin_orm::Validate for PageItem {}
+
+#[test]
+fn test_pagination_and_count() {
+    let mut pool = PgPool::connect(test_config(), 1).unwrap();
+    exec(&mut pool, "DROP TABLE IF EXISTS orm_page_test");
+    PageItem::create_table(&mut pool).unwrap();
+    let mut items: Vec<PageItem> = (0..25)
+        .map(|i| PageItem {
+            id: 0,
+            name: format!("item{:02}", i),
+            bucket: i % 3,
+        })
+        .collect();
+    chopin_orm::batch_insert(&mut items, &mut pool).unwrap();
+
+    // raw ORDER BY + paginate: count must not carry ORDER BY
+    let page = PageItem::find()
+        .order_by("name")
+        .paginate(10)
+        .page(3)
+        .fetch(&mut pool)
+        .unwrap();
+    assert_eq!(page.total, 25);
+    assert_eq!(page.total_pages, 3);
+    assert_eq!(page.items.len(), 5);
+    assert_eq!(page.items[0].name, "item20");
+
+    // count ignores LIMIT/OFFSET
+    let n = PageItem::find()
+        .order_by_col(PageItemColumn::name, Order::Asc)
+        .limit(3)
+        .offset(20)
+        .count(&mut pool)
+        .unwrap();
+    assert_eq!(n, 25);
+
+    // count with GROUP BY counts groups
+    let groups = PageItem::find()
+        .select_only(vec![PageItemColumn::bucket.count()])
+        .group_by_col(PageItemColumn::bucket)
+        .count(&mut pool)
+        .unwrap();
+    assert_eq!(groups, 3);
+
+    // filtered count with a HAVING parameter
+    let big_groups = PageItem::find()
+        .filter(PageItemColumn::bucket.gte(0))
+        .group_by_col(PageItemColumn::bucket)
+        .having(("COUNT(*) > {}", vec![8i64.to_sql()]))
+        .count(&mut pool)
+        .unwrap();
+    assert_eq!(big_groups, 1); // bucket 0 has 9 rows, the others 8
+
+    assert!(PageItem::find().paginate(0).fetch(&mut pool).is_err());
+    assert!(
+        PageItem::find()
+            .paginate(usize::MAX / 2)
+            .page(3)
+            .fetch(&mut pool)
+            .is_err()
+    );
+}
+
+#[derive(Model, Debug, Clone, PartialEq)]
+#[model(table_name = "orm_ph_test")]
+pub struct PhItem {
+    #[model(primary_key)]
+    pub id: i32,
+    pub name: String,
+    pub tags: Vec<String>,
+}
+impl chopin_orm::Validate for PhItem {}
+
+#[test]
+fn test_placeholder_combinations_against_database() {
+    let mut pool = PgPool::connect(test_config(), 1).unwrap();
+    exec(&mut pool, "DROP TABLE IF EXISTS orm_ph_test");
+    PhItem::create_table(&mut pool).unwrap();
+    let mut rows = vec![
+        PhItem {
+            id: 0,
+            name: "50%_off".into(),
+            tags: vec![],
+        },
+        PhItem {
+            id: 0,
+            name: "500 off".into(),
+            tags: vec!["x".into()],
+        },
+    ];
+    chopin_orm::batch_insert(&mut rows, &mut pool).unwrap();
+    let (first, second) = (rows[0].id, rows[1].id);
+
+    // DSL ($1) followed by a tuple filter written with its own `$1`.
+    let hit = PhItem::find()
+        .filter(PhItemColumn::name.eq("50%_off"))
+        .filter(("id = $1", vec![first.to_sql()]))
+        .all(&mut pool)
+        .unwrap();
+    assert_eq!(hit.len(), 1);
+
+    // `{}` inside a string literal is SQL text, not a placeholder.
+    let empty_tags = PhItem::find()
+        .filter(("tags = '{}' AND id <> {}", vec![second.to_sql()]))
+        .all(&mut pool)
+        .unwrap();
+    assert_eq!(empty_tags.len(), 1);
+    assert_eq!(empty_tags[0].id, first);
+
+    // empty IN / NOT IN lists
+    let none = PhItem::find()
+        .filter(PhItemColumn::id.is_in(Vec::<i32>::new()))
+        .all(&mut pool)
+        .unwrap();
+    assert!(none.is_empty());
+    let all = PhItem::find()
+        .filter(PhItemColumn::id.not_in(Vec::<i32>::new()))
+        .all(&mut pool)
+        .unwrap();
+    assert_eq!(all.len(), 2);
+
+    // LIKE helpers escape wildcards: "50%_" must not match "500 off".
+    let like = PhItem::find()
+        .filter(PhItemColumn::name.starts_with("50%_"))
+        .all(&mut pool)
+        .unwrap();
+    assert_eq!(like.len(), 1);
+    assert_eq!(like[0].id, first);
+
+    // user-supplied sort column is whitelisted
+    let sorted = PhItem::find()
+        .order_by_column("id", "desc".parse().unwrap())
+        .unwrap()
+        .all(&mut pool)
+        .unwrap();
+    assert_eq!(sorted[0].id, second);
+    assert!(
+        PhItem::find()
+            .order_by_column("name; DROP TABLE orm_ph_test", Order::Asc)
+            .is_err()
+    );
+}
+
+// ─── Joins ──────────────────────────────────────────────────────────────────
+
+#[derive(Model, Debug, Clone, PartialEq)]
+#[model(table_name = "orm_join_authors", has_many(JoinPost, fk = "writer_id"))]
+pub struct JoinAuthor {
+    #[model(primary_key)]
+    pub author_no: i32,
+    pub name: String,
+}
+impl chopin_orm::Validate for JoinAuthor {}
+
+#[derive(Model, Debug, Clone, PartialEq)]
+#[model(table_name = "orm_join_posts")]
+pub struct JoinPost {
+    #[model(primary_key)]
+    pub id: i32,
+    pub name: String,
+    #[model(belongs_to(JoinAuthor))]
+    pub writer_id: i32,
+}
+impl chopin_orm::Validate for JoinPost {}
+
+#[test]
+fn test_join_child_and_parent() {
+    let mut pool = PgPool::connect(test_config(), 1).unwrap();
+    exec(&mut pool, "DROP TABLE IF EXISTS orm_join_posts");
+    exec(&mut pool, "DROP TABLE IF EXISTS orm_join_authors");
+    let stmt = JoinPost::create_table_stmt();
+    assert!(
+        stmt.contains(r#"FOREIGN KEY ("writer_id") REFERENCES "orm_join_authors" ("author_no")"#),
+        "{stmt}"
+    );
+    JoinAuthor::create_table(&mut pool).unwrap();
+    JoinPost::create_table(&mut pool).unwrap();
+
+    let mut alice = JoinAuthor {
+        author_no: 0,
+        name: "alice".into(),
+    };
+    alice.insert(&mut pool).unwrap();
+    let mut bob = JoinAuthor {
+        author_no: 0,
+        name: "bob".into(),
+    };
+    bob.insert(&mut pool).unwrap();
+    for (title, writer) in [
+        ("p1", alice.author_no),
+        ("p2", alice.author_no),
+        ("p3", bob.author_no),
+    ] {
+        JoinPost {
+            id: 0,
+            name: title.into(),
+            writer_id: writer,
+        }
+        .insert(&mut pool)
+        .unwrap();
+    }
+
+    // Both tables have a `name` column: the select list must be qualified.
+    let authors = JoinAuthor::find()
+        .join_child::<JoinPost>()
+        .filter(JoinAuthorColumn::name.eq("alice"))
+        .all(&mut pool)
+        .unwrap();
+    assert_eq!(authors.len(), 2); // one row per child
+    assert!(authors.iter().all(|a| a == &alice));
+
+    let posts = JoinPost::find()
+        .join_parent::<JoinAuthor>()
+        .filter(JoinPostColumn::name.neq("p2"))
+        .filter(("\"orm_join_authors\".\"name\" = {}", vec!["alice".to_sql()]))
+        .all(&mut pool)
+        .unwrap();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].name, "p1");
+
+    let n = JoinPost::find()
+        .join_parent::<JoinAuthor>()
+        .count(&mut pool)
+        .unwrap();
+    assert_eq!(n, 3);
+
+    assert_eq!(posts[0].fetch_writer(&mut pool).unwrap().unwrap(), alice);
+    let alice_posts = alice.fetch_joinposts(&mut pool).unwrap();
+    assert_eq!(alice_posts.len(), 2);
+}
+
+// ─── Extra column types ─────────────────────────────────────────────────────
+
+#[derive(Model, Debug, Clone, PartialEq)]
+#[model(table_name = "orm_more_types")]
+pub struct MoreTypes {
+    #[model(primary_key)]
+    pub id: i64,
+    pub small: i16,
+    pub real: f32,
+    pub blob: Vec<u8>,
+    pub maybe_blob: Option<Vec<u8>>,
+    pub tags: Vec<String>,
+    pub nums: Vec<i32>,
+    #[model(sql_type = "VARCHAR(32)")]
+    pub code: String,
+}
+impl chopin_orm::Validate for MoreTypes {}
+
+#[test]
+fn test_more_column_types_roundtrip() {
+    let mut pool = PgPool::connect(test_config(), 1).unwrap();
+    exec(&mut pool, "DROP TABLE IF EXISTS orm_more_types");
+    let stmt = MoreTypes::create_table_stmt();
+    for frag in [
+        r#""small" SMALLINT NOT NULL"#,
+        r#""real" REAL NOT NULL"#,
+        r#""blob" BYTEA NOT NULL"#,
+        r#""maybe_blob" BYTEA,"#,
+        r#""tags" TEXT[] NOT NULL"#,
+        r#""nums" INT[] NOT NULL"#,
+        r#""code" VARCHAR(32) NOT NULL"#,
+    ] {
+        assert!(stmt.contains(frag), "missing {frag} in {stmt}");
+    }
+    MoreTypes::create_table(&mut pool).unwrap();
+    let mut v = MoreTypes {
+        id: 0,
+        small: -7,
+        real: 1.5,
+        blob: vec![0, 1, 255],
+        maybe_blob: None,
+        tags: vec!["a".into(), "b c".into()],
+        nums: vec![1, -2, 3],
+        code: "XY".into(),
+    };
+    v.insert(&mut pool).unwrap();
+    let back = MoreTypes::find().one(&mut pool).unwrap().unwrap();
+    assert_eq!(back, v);
+}
+
+// ─── Migrations ─────────────────────────────────────────────────────────────
+
+struct SqlMigration {
+    name: &'static str,
+    up: &'static [&'static str],
+    down: &'static [&'static str],
+}
+
+impl Migration for SqlMigration {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn up(&self, executor: &mut dyn Executor) -> OrmResult<()> {
+        for sql in self.up {
+            executor.execute(sql, &[])?;
+        }
+        Ok(())
+    }
+    fn down(&self, executor: &mut dyn Executor) -> OrmResult<()> {
+        for sql in self.down {
+            executor.execute(sql, &[])?;
+        }
+        Ok(())
+    }
+}
+
+static MIG_A: SqlMigration = SqlMigration {
+    name: "orm_it_001_a",
+    up: &[
+        "CREATE TABLE orm_mig_a (id INT)",
+        "INSERT INTO orm_mig_runs VALUES ('a')",
+    ],
+    down: &["DROP TABLE orm_mig_a"],
+};
+static MIG_B: SqlMigration = SqlMigration {
+    name: "orm_it_002_b",
+    up: &[
+        "CREATE TABLE orm_mig_b (id INT)",
+        "INSERT INTO orm_mig_runs VALUES ('b')",
+    ],
+    down: &["DROP TABLE orm_mig_b"],
+};
+static MIG_BROKEN: SqlMigration = SqlMigration {
+    name: "orm_it_003_broken",
+    up: &[
+        "CREATE TABLE orm_mig_partial (id INT)",
+        "INSERT INTO orm_mig_runs VALUES ('c')",
+        "SELECT * FROM orm_mig_table_that_does_not_exist",
+    ],
+    down: &[],
+};
+
+fn count_rows(pool: &mut PgPool, sql: &str) -> i64 {
+    let rows = pool.get().unwrap().query(sql, &[]).unwrap();
+    match rows[0].get(0).unwrap() {
+        chopin_pg::PgValue::Int8(n) => n,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn applied(pool: &mut PgPool, all: &[&dyn Migration]) -> Vec<bool> {
+    MigrationManager::status(pool, all)
+        .unwrap()
+        .iter()
+        .map(|s| s.applied)
+        .collect()
+}
+
+#[test]
+fn test_migrations_locking_atomicity_and_steps() {
+    let mut pool = PgPool::connect(test_config(), 3).unwrap();
+    MigrationManager::ensure_migrations_table(&mut pool).unwrap();
+    exec(
+        &mut pool,
+        "DELETE FROM __chopin_migrations WHERE name LIKE 'orm_it_%'",
+    );
+    for t in ["orm_mig_a", "orm_mig_b", "orm_mig_partial", "orm_mig_runs"] {
+        exec(&mut pool, &format!("DROP TABLE IF EXISTS {t}"));
+    }
+    exec(&mut pool, "CREATE TABLE orm_mig_runs (name TEXT)");
+
+    // Several "app instances" migrate at once: each migration runs once.
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            std::thread::spawn(|| {
+                let mut pool = PgPool::connect(test_config(), 3).unwrap();
+                MigrationManager::up(&mut pool, &[&MIG_A, &MIG_B])
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+    let runs = "SELECT COUNT(*) FROM orm_mig_runs WHERE name = ";
+    assert_eq!(count_rows(&mut pool, &format!("{runs}'a'")), 1);
+    assert_eq!(count_rows(&mut pool, &format!("{runs}'b'")), 1);
+
+    // A failing migration leaves neither schema changes nor a ledger row.
+    let all: [&dyn Migration; 3] = [&MIG_A, &MIG_B, &MIG_BROKEN];
+    assert!(MigrationManager::up(&mut pool, &all).is_err());
+    let relation = "SELECT COUNT(*) FROM pg_class WHERE relname = ";
+    assert_eq!(
+        count_rows(&mut pool, &format!("{relation}'orm_mig_partial'")),
+        0
+    );
+    assert_eq!(count_rows(&mut pool, &format!("{runs}'c'")), 0);
+    assert_eq!(applied(&mut pool, &all), vec![true, true, false]);
+
+    // Inside a caller's transaction the migration nests in a savepoint and
+    // the transaction stays usable.
+    {
+        let mut conn = pool.get().unwrap();
+        let mut tx = chopin_orm::Transaction::begin(&mut conn).unwrap();
+        assert!(MigrationManager::up(&mut tx, &all).is_err());
+        tx.execute("SELECT 1", &[]).unwrap();
+        tx.rollback().unwrap();
+    }
+    assert_eq!(
+        count_rows(&mut pool, &format!("{relation}'orm_mig_partial'")),
+        0
+    );
+
+    // Revert one step: only the last applied migration (B).
+    assert_eq!(MigrationManager::down_steps(&mut pool, &all, 1).unwrap(), 1);
+    assert_eq!(applied(&mut pool, &all), vec![true, false, false]);
+    assert_eq!(count_rows(&mut pool, &format!("{relation}'orm_mig_b'")), 0);
+
+    // `down` reverts everything that is left.
+    MigrationManager::down(&mut pool, &all).unwrap();
+    assert_eq!(applied(&mut pool, &all), vec![false, false, false]);
+    exec(&mut pool, "DROP TABLE orm_mig_runs");
+}
+
+#[cfg(all(feature = "chrono", feature = "decimal"))]
+mod feature_types {
+    use super::{exec, test_config};
+    use chopin_orm::Model;
+    use chopin_pg::PgPool;
+
+    #[derive(Model, Debug, Clone, PartialEq)]
+    #[model(table_name = "orm_feature_types")]
+    pub struct Stamped {
+        #[model(primary_key)]
+        pub id: i32,
+        pub at: chrono::NaiveDateTime,
+        pub price: rust_decimal::Decimal,
+        pub maybe_at: Option<chrono::NaiveDateTime>,
+    }
+    impl chopin_orm::Validate for Stamped {}
+
+    #[test]
+    fn test_chrono_and_decimal_columns() {
+        let stmt = Stamped::create_table_stmt();
+        assert!(stmt.contains(r#""at" TIMESTAMP NOT NULL"#), "{stmt}");
+        assert!(stmt.contains(r#""price" NUMERIC NOT NULL"#), "{stmt}");
+        let mut pool = PgPool::connect(test_config(), 1).unwrap();
+        exec(&mut pool, "DROP TABLE IF EXISTS orm_feature_types");
+        Stamped::create_table(&mut pool).unwrap();
+        let at = chrono::NaiveDate::from_ymd_opt(2024, 2, 29)
+            .unwrap()
+            .and_hms_micro_opt(12, 34, 56, 789)
+            .unwrap();
+        let mut v = Stamped {
+            id: 0,
+            at,
+            price: "12.3450".parse().unwrap(),
+            maybe_at: None,
+        };
+        v.insert(&mut pool).unwrap();
+        let back = Stamped::find().one(&mut pool).unwrap().unwrap();
+        assert_eq!(back, v);
+    }
 }

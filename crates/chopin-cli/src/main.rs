@@ -1,9 +1,11 @@
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 use colored::*;
+use std::process::{Command, ExitStatus};
 
 mod check;
 mod config;
+mod db;
 mod deploy;
 mod generate;
 mod migrations;
@@ -81,6 +83,9 @@ enum GenerateCommands {
         /// Field definitions as name:type pairs
         #[arg(required = true)]
         fields: Vec<String>,
+        /// Overwrite an existing model file
+        #[arg(long)]
+        force: bool,
     },
     /// Generate a full CRUD scaffold: model, migration, services, handlers, errors
     ///
@@ -125,17 +130,73 @@ enum MigrateCommands {
         #[arg(default_value_t = 1)]
         steps: u32,
     },
-    /// Generate a new migration
+    /// Generate a new migration (migrations/{UTC timestamp}_{name}/{up,down}.sql)
     Generate { name: String },
 }
-#[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
 
+/// A child process (cargo, psql, pg_dump, …) exited unsuccessfully.
+/// `chopin` exits with the same status code.
+#[derive(Debug)]
+struct ChildFailed {
+    program: String,
+    status: ExitStatus,
+}
+
+impl std::fmt::Display for ChildFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "`{}` failed ({})", self.program, self.status)
+    }
+}
+
+impl std::error::Error for ChildFailed {}
+
+impl ChildFailed {
+    fn exit_code(&self) -> i32 {
+        if let Some(code) = self.status.code() {
+            return if code == 0 { 1 } else { code };
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(signal) = self.status.signal() {
+                return 128 + signal;
+            }
+        }
+        1
+    }
+}
+
+/// Run `cmd` with inherited stdio and turn a non-zero exit into an error.
+fn run_child(cmd: &mut Command) -> Result<()> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let status = cmd
+        .status()
+        .with_context(|| format!("failed to run `{program}`"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(ChildFailed { program, status }.into())
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    if let Err(err) = run(cli) {
+        if let Some(child) = err.downcast_ref::<ChildFailed>() {
+            eprintln!("{} {}", "✗".red().bold(), child);
+            std::process::exit(child.exit_code());
+        }
+        eprintln!("{} {:#}", "Error:".red().bold(), err);
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::New { name } => {
             println!("{} Creating new project: {}", "🎹".bold(), name.green());
-            create_project(&name)?;
+            generate::create_project(&std::env::current_dir()?, &name)?;
             println!(
                 "{} Project {} created successfully!",
                 "✓".green().bold(),
@@ -152,7 +213,7 @@ async fn main() -> Result<()> {
                 "Chopin".cyan()
             );
             // Try cargo-watch first, fall back to plain cargo run.
-            let has_cargo_watch = std::process::Command::new("cargo")
+            let has_cargo_watch = Command::new("cargo")
                 .args(["watch", "--version"])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -166,10 +227,7 @@ async fn main() -> Result<()> {
                     "→".cyan(),
                     "cargo-watch".green()
                 );
-                let mut child = std::process::Command::new("cargo")
-                    .args(["watch", "-x", "run", "-w", "src"])
-                    .spawn()?;
-                child.wait()?;
+                run_child(Command::new("cargo").args(["watch", "-x", "run", "-w", "src"]))?;
             } else {
                 println!(
                     "  {} {} not found — falling back to plain cargo run",
@@ -181,8 +239,7 @@ async fn main() -> Result<()> {
                     "→".cyan(),
                     "cargo install cargo-watch".green()
                 );
-                let mut child = std::process::Command::new("cargo").arg("run").spawn()?;
-                child.wait()?;
+                run_child(Command::new("cargo").arg("run"))?;
             }
         }
         Commands::Build => {
@@ -190,11 +247,7 @@ async fn main() -> Result<()> {
                 "{} Building for production (release profile)...",
                 "🏗️".bold()
             );
-            let mut child = std::process::Command::new("cargo")
-                .arg("build")
-                .arg("--release")
-                .spawn()?;
-            child.wait()?;
+            run_child(Command::new("cargo").args(["build", "--release"]))?;
         }
         Commands::Migrate { command } => {
             let project_dir = std::env::current_dir()?;
@@ -207,62 +260,53 @@ async fn main() -> Result<()> {
             match command {
                 DbCommands::Shell => {
                     println!("{} Opening database shell...", "🐚".bold());
-                    let mut cmd = std::process::Command::new("psql");
-                    cmd.arg(db_url);
-                    cmd.spawn()?.wait()?;
+                    run_child(&mut db::pg_tool_command("psql", db_url)?)?;
                 }
                 DbCommands::Dump { file } => {
                     println!("{} Dumping data to {}...", "💾".bold(), file.yellow());
-                    let mut cmd = std::process::Command::new("pg_dump");
-                    cmd.arg(db_url);
+                    let mut cmd = db::pg_tool_command("pg_dump", db_url)?;
                     cmd.arg("-f").arg(&file);
-                    cmd.spawn()?.wait()?;
+                    run_child(&mut cmd)?;
                 }
                 DbCommands::Restore { file } => {
                     println!("{} Restoring data from {}...", "📥".bold(), file.yellow());
-                    let mut cmd = std::process::Command::new("psql");
-                    cmd.arg(db_url);
-                    cmd.arg("-f").arg(&file);
-                    cmd.spawn()?.wait()?;
+                    let mut cmd = db::pg_tool_command("psql", db_url)?;
+                    // Without ON_ERROR_STOP psql exits 0 even when statements fail.
+                    cmd.args(["-X", "-v", "ON_ERROR_STOP=1", "-f"]).arg(&file);
+                    run_child(&mut cmd)?;
                 }
                 DbCommands::Seed => {
                     println!("{} Running seed script...", "🌱".bold());
                     // Build then exec the project binary with CHOPIN_SEED=1 env var.
                     // The project's main.rs should check this env var and call its
                     // seed function before returning.
-                    let exit = std::process::Command::new("cargo")
-                        .args(["run", "--", "--seed"])
-                        .env("CHOPIN_SEED", "1")
-                        .status()?;
-                    if !exit.success() {
-                        anyhow::bail!("Seed script exited with status: {}", exit);
-                    }
+                    run_child(
+                        Command::new("cargo")
+                            .args(["run", "--", "--seed"])
+                            .env("CHOPIN_SEED", "1"),
+                    )?;
                     println!("{} Seed complete.", "✓".green().bold());
                 }
             }
         }
-        Commands::Generate { command } => match command {
-            GenerateCommands::Auth => {
-                let project_dir = std::env::current_dir()?;
-                generate::generate_auth(&project_dir)?;
+        Commands::Generate { command } => {
+            let project_dir = std::env::current_dir()?;
+            match command {
+                GenerateCommands::Auth => generate::generate_auth(&project_dir)?,
+                GenerateCommands::App { name } => generate::generate_app(&project_dir, &name)?,
+                GenerateCommands::Handler { app, name } => {
+                    generate::generate_handler(&project_dir, &app, &name)?
+                }
+                GenerateCommands::Model {
+                    name,
+                    fields,
+                    force,
+                } => generate::generate_model(&project_dir, &name, &fields, force)?,
+                GenerateCommands::Scaffold { name, fields } => {
+                    generate::generate_scaffold(&project_dir, &name, &fields)?
+                }
             }
-            GenerateCommands::App { name } => {
-                let project_dir = std::env::current_dir()?;
-                generate::generate_app(&project_dir, &name)?;
-            }
-            GenerateCommands::Handler { app, name } => {
-                let project_dir = std::env::current_dir()?;
-                generate::generate_handler(&project_dir, &app, &name)?;
-            }
-            GenerateCommands::Model { name, fields } => {
-                let project_dir = std::env::current_dir()?;
-                generate::generate_model(&project_dir, &name, &fields)?;
-            }
-            GenerateCommands::Scaffold { name, fields } => {
-                let project_dir = std::env::current_dir()?;
-                generate::generate_scaffold(&project_dir, &name, &fields)?;
-            }
-        },
+        }
         Commands::Check => {
             let project_dir = std::env::current_dir()?;
             check::run_checks(&project_dir)?;
@@ -272,11 +316,7 @@ async fn main() -> Result<()> {
                 let project_dir = std::env::current_dir()?;
                 deploy::generate_dockerfile(&project_dir)?;
             } else {
-                println!(
-                    "{} Unknown deploy target '{}'. Try: 'docker'",
-                    "⚠".yellow(),
-                    target
-                );
+                anyhow::bail!("unknown deploy target '{}'. Try: 'docker'", target);
             }
         }
         Commands::Openapi => {
@@ -291,51 +331,24 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn create_project(name: &str) -> Result<()> {
-    let path = std::env::current_dir()?.join(name);
-    if path.exists() {
-        anyhow::bail!("Directory already exists: {}", name);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_child_propagates_failure() {
+        let err = run_child(Command::new("sh").args(["-c", "exit 3"])).unwrap_err();
+        let failed = err.downcast_ref::<ChildFailed>().expect("ChildFailed");
+        assert_eq!(failed.exit_code(), 3);
     }
 
-    std::fs::create_dir_all(path.join("src/apps"))?;
+    #[test]
+    fn run_child_success() {
+        run_child(Command::new("sh").args(["-c", "exit 0"])).unwrap();
+    }
 
-    // Cargo.toml
-    let cargo_toml = format!(
-        r#"[package]
-name = "{}"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-chopin-core = "0.5"
-chopin-macros = "0.1"
-serde = {{ version = "1.0", features = ["derive"] }}
-"#,
-        name
-    );
-    std::fs::write(path.join("Cargo.toml"), cargo_toml)?;
-
-    // src/main.rs — uses macro-based route discovery
-    let main_rs = r#"use chopin_core::Chopin;
-mod apps;
-
-fn main() {
-    println!("🎹 Starting {} server on 0.0.0.0:8080", env!("CARGO_PKG_NAME"));
-
-    Chopin::new()
-        .mount_all_routes()
-        .serve("0.0.0.0:8080")
-        .unwrap();
-}
-"#;
-    std::fs::write(path.join("src/main.rs"), main_rs)?;
-
-    // src/apps/mod.rs placeholder
-    std::fs::create_dir_all(path.join("src/apps"))?;
-    std::fs::write(
-        path.join("src/apps/mod.rs"),
-        "// Add your app modules here, e.g.:\n// pub mod todos;\n",
-    )?;
-
-    Ok(())
+    #[test]
+    fn run_child_missing_program_is_an_error() {
+        assert!(run_child(&mut Command::new("chopin-definitely-not-a-program")).is_err());
+    }
 }

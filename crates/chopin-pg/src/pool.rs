@@ -44,7 +44,10 @@ pub struct PgPoolConfig {
     pub idle_timeout: Option<Duration>,
     /// Maximum time to wait when all connections are busy (`get()`).
     pub checkout_timeout: Option<Duration>,
-    /// Maximum time to wait when creating a new connection.
+    /// Maximum time to establish a new connection (TCP connect, TLS,
+    /// startup and authentication); after it the attempt fails with
+    /// [`PgError::Timeout`].  `None` falls back to the connection config's
+    /// [`connect_timeout`](crate::PgConfig::connect_timeout).
     pub connection_timeout: Option<Duration>,
     /// If true, run a validation query before returning a connection from the pool.
     pub test_on_checkout: bool,
@@ -138,16 +141,41 @@ struct PooledConn {
     conn: PgConnection,
     created_at: Instant,
     last_used: Instant,
+    /// I/O timeout the connection was created with; restored on return so a
+    /// per-checkout `set_io_timeout` does not leak to the next user.
+    io_timeout: Duration,
 }
 
 impl PooledConn {
     fn new(conn: PgConnection) -> Self {
         let now = Instant::now();
+        let io_timeout = conn.io_timeout();
         Self {
             conn,
             created_at: now,
             last_used: now,
+            io_timeout,
         }
+    }
+
+    /// Prepare a connection that is being returned to the pool for the next
+    /// user.  Returns `false` if it must be discarded instead:
+    ///
+    /// - it is broken;
+    /// - a request is still in flight (an unconsumed response — e.g. after a
+    ///   leaked cursor/COPY guard) or unread server bytes are buffered, which
+    ///   could otherwise be read by the next user as their own results;
+    /// - it is inside a transaction (open or failed) and `ROLLBACK` fails.
+    fn reset_for_reuse(&mut self) -> bool {
+        let conn = &mut self.conn;
+        conn.set_io_timeout(self.io_timeout);
+        if conn.is_broken() || conn.is_in_flight() || conn.has_unread_data() {
+            return false;
+        }
+        if conn.in_transaction() && (conn.rollback().is_err() || conn.in_transaction()) {
+            return false;
+        }
+        !conn.is_broken()
     }
 
     /// Returns `true` if this connection has exceeded its max lifetime.
@@ -244,7 +272,7 @@ impl PgPool {
     pub fn connect(config: PgConfig, size: usize) -> PgResult<Self> {
         let mut pool = Self::new(config, size);
         for _ in 0..size {
-            let conn = PgConnection::connect(&pool.config)?;
+            let conn = pool.open_conn()?;
             pool.idle.push_back(PooledConn::new(conn));
             pool.stats.total_connections_created += 1;
         }
@@ -256,11 +284,22 @@ impl PgPool {
         let min = pool_config.min_size.min(pool_config.max_size);
         let mut pool = Self::with_config(config, pool_config);
         for _ in 0..min {
-            let conn = PgConnection::connect(&pool.config)?;
+            let conn = pool.open_conn()?;
             pool.idle.push_back(PooledConn::new(conn));
             pool.stats.total_connections_created += 1;
         }
         Ok(pool)
+    }
+
+    /// Open a new connection, bounded by the pool's `connection_timeout`
+    /// (or, when that is unset, by the connection config's own
+    /// `connect_timeout`).
+    fn open_conn(&self) -> PgResult<PgConnection> {
+        let timeout = self
+            .pool_config
+            .connection_timeout
+            .or(self.config.connect_timeout);
+        PgConnection::connect_bounded(&self.config, timeout)
     }
 
     // ─── Checkout Methods ─────────────────────────────────────
@@ -296,7 +335,7 @@ impl PgPool {
                 self.stats.total_connections_closed += 1;
                 if self.pool_config.auto_reconnect {
                     // Replace with a fresh connection
-                    let new_conn = PgConnection::connect(&self.config)?;
+                    let new_conn = self.open_conn()?;
                     pooled = PooledConn::new(new_conn);
                     self.stats.total_connections_created += 1;
                 } else {
@@ -311,7 +350,7 @@ impl PgPool {
         // No idle connection — can we create a new one?
         let total = self.active + self.idle.len();
         if total < self.pool_config.max_size {
-            let conn = PgConnection::connect(&self.config)?;
+            let conn = self.open_conn()?;
             self.stats.total_connections_created += 1;
             let pooled = PooledConn::new(conn);
             return Ok(pooled);
@@ -412,10 +451,12 @@ impl PgPool {
     fn return_conn(&mut self, mut pooled: PooledConn) {
         self.active = self.active.saturating_sub(1);
 
-        // Discard broken connections — they cannot be reused.
-        if pooled.conn.is_broken() {
+        // Discard connections that cannot be handed to another user safely:
+        // broken, mid-request, or stuck in a transaction that could not be
+        // rolled back.
+        if !pooled.reset_for_reuse() {
             self.stats.total_connections_closed += 1;
-            return; // pooled dropped here → PgConnection::drop sends Terminate
+            return; // pooled dropped here → PgConnection::drop closes it
         }
 
         pooled.last_used = Instant::now();
@@ -445,7 +486,7 @@ impl PgPool {
         let need = effective - current;
         let mut created = 0;
         for _ in 0..need {
-            let conn = PgConnection::connect(&self.config)?;
+            let conn = self.open_conn()?;
             self.idle.push_back(PooledConn::new(conn));
             self.stats.total_connections_created += 1;
             created += 1;
@@ -478,7 +519,7 @@ impl PgPool {
         if total < self.pool_config.min_size {
             let need = self.pool_config.min_size - total;
             for _ in 0..need {
-                if let Ok(conn) = PgConnection::connect(&self.config) {
+                if let Ok(conn) = self.open_conn() {
                     self.idle.push_back(PooledConn::new(conn));
                     self.stats.total_connections_created += 1;
                 }
@@ -622,8 +663,11 @@ mod tests {
     use crate::connection::PgConfig;
     use crate::error::PgError;
 
+    /// Config pointing at a port nothing listens on: these unit tests must
+    /// never reach a real server (e.g. `reap()` tops the pool up to
+    /// `min_size`, which attempts a connection).
     fn dummy_config() -> PgConfig {
-        PgConfig::new("127.0.0.1", 5432, "test", "test", "testdb")
+        PgConfig::new("127.0.0.1", 1, "test", "test", "testdb")
     }
 
     // ─── PgPoolConfig Defaults ────────────────────────────────────────────────
@@ -944,5 +988,45 @@ mod tests {
         let mut pool = PgPool::new(dummy_config(), 10);
         pool.reap(); // must not panic on empty idle queue
         assert_eq!(pool.idle_connections(), 0);
+    }
+
+    /// Connections, pools and rows can be moved to (and the pool shared
+    /// with) other threads — e.g. `Arc<PgPool>` in a `lazy_static`.
+    #[test]
+    fn test_send_and_sync() {
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<PgPool>();
+        send_sync::<PgConnection>();
+        send_sync::<crate::Row>();
+        send_sync::<crate::statement::StatementCache>();
+    }
+
+    // ─── connection_timeout ───────────────────────────────────────────────────
+
+    #[test]
+    fn test_connection_timeout_bounds_connecting_to_an_unresponsive_server() {
+        // Accepts TCP connections (via the listen backlog) but never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cfg = PgConfig::new("127.0.0.1", port, "u", "p", "d").with_connect_timeout(None);
+        let pool_cfg = || {
+            PgPoolConfig::new()
+                .max_size(1)
+                .min_size(1)
+                .connection_timeout(Duration::from_millis(300))
+        };
+
+        let start = Instant::now();
+        let res = PgPool::connect_with_config(cfg.clone(), pool_cfg());
+        assert!(matches!(res, Err(PgError::Timeout)), "{:?}", res.err());
+        assert!(start.elapsed() < Duration::from_secs(3));
+
+        // A lazily created connection in get() is bounded the same way.
+        let mut pool = PgPool::with_config(cfg, pool_cfg());
+        let start = Instant::now();
+        let res = pool.get().map(|_| ());
+        assert!(matches!(res, Err(PgError::Timeout)), "{:?}", res);
+        assert!(start.elapsed() < Duration::from_secs(3));
+        drop(listener);
     }
 }

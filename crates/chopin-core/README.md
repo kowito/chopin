@@ -298,17 +298,14 @@ router.layer_path("/admin", auth_middleware);
 
 ## WebSocket
 
-```rust
-use chopin_core::{get, Context, Response};
-use chopin_core::websocket::{ws_upgrade, decode_frame, encode_text};
+The `websocket` module implements the RFC 6455 handshake and frame codec:
+`is_upgrade_request` / `ws_upgrade` validate an upgrade and build the
+`101 Switching Protocols` response, `decode_frame` parses and validates client
+frames, and `encode_text` / `encode_binary` / `encode_close` / `encode_ping` /
+`encode_pong` build server frames.
 
-#[get("/ws")]
-fn websocket_handler(ctx: Context) -> Response {
-    // Returns the 101 Switching Protocols upgrade response.
-    // The actual WS frame loop runs in the connection slab after this returns.
-    ws_upgrade(&ctx).unwrap_or_else(|| Response::bad_request("Not a WS upgrade"))
-}
-```
+**Codec only for now:** the server does not yet hand an upgraded connection
+to a WebSocket session — after a `101` response the connection is closed.
 
 ---
 

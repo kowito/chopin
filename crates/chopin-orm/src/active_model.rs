@@ -9,10 +9,13 @@
 //!
 //! // Partial update — only the `email` column is written:
 //! let mut am = ActiveModel::from(user);
-//! am.set_email("new@example.com".to_string());
+//! am.set("email", "new@example.com".to_string());
 //! am.save(&mut pool)?;
 //! ```
-use crate::{Executor, Model, OrmError, OrmResult, PgValue};
+use crate::{
+    Executor, Model, OrmError, OrmResult, PgValue, debug_check_placeholders, pk_where, quote_ident,
+    quote_table, quoted_list,
+};
 #[derive(Clone, Debug, PartialEq)]
 pub enum ActiveValue<V> {
     /// The value has been explicitly set and should be persisted.
@@ -71,6 +74,9 @@ impl<M: Model> ActiveModel<M> {
     }
 
     /// Flag a column as modified and stage its value for an upcoming transaction.
+    ///
+    /// `column` must be one of the model's (unquoted) column names; unknown
+    /// names make the next `insert`/`update`/`save` fail.
     pub fn set<T: crate::ToSql>(&mut self, column: &'static str, value: T) {
         let sql_val = value.to_sql();
         if let Some(existing) = self.changes.iter_mut().find(|(c, _)| *c == column) {
@@ -118,6 +124,23 @@ impl<M: Model> ActiveModel<M> {
         }
     }
 
+    /// Returns an error if a staged column is not one of `M`'s columns.
+    ///
+    /// Column names passed to [`ActiveModel::set`] end up in the generated
+    /// SQL, so they are checked against the model before any statement runs.
+    fn check_columns(&self) -> OrmResult<()> {
+        for (col, _) in &self.changes {
+            if !M::columns().contains(col) {
+                return Err(OrmError::ModelError(format!(
+                    "unknown column `{}` for table `{}`",
+                    col,
+                    M::table_name()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Executes a minimal `INSERT` using only tracked changes.
     ///
     /// Validates the model before persisting.
@@ -128,6 +151,7 @@ impl<M: Model> ActiveModel<M> {
         if !self.has_changes() {
             return self.inner.insert(executor);
         }
+        self.check_columns()?;
 
         let mut cols = Vec::new();
         let mut vals = Vec::new();
@@ -141,12 +165,13 @@ impl<M: Model> ActiveModel<M> {
         let bindings: Vec<String> = (1..=cols.len()).map(|i| format!("${}", i)).collect();
         let query = format!(
             "INSERT INTO {} ({}) VALUES ({}) RETURNING {}",
-            M::table_name(),
-            cols.join(", "),
+            quote_table(M::table_name()),
+            quoted_list(&cols),
             bindings.join(", "),
-            M::columns().join(", ")
+            quoted_list(M::columns())
         );
 
+        debug_check_placeholders(&query, vals.len());
         let params: Vec<&dyn chopin_pg::types::ToSql> = vals.iter().map(|v| v as _).collect();
         let rows = executor.query(&query, &params)?;
 
@@ -169,37 +194,30 @@ impl<M: Model> ActiveModel<M> {
         if !self.has_changes() {
             return Ok(());
         }
+        self.check_columns()?;
 
         let mut set_clauses = Vec::new();
         let mut query_values = Vec::new();
-        let mut param_idx = 1;
 
         for (col, val) in &self.changes {
             if let ActiveValue::Set(v) = val {
-                set_clauses.push(format!("{} = ${}", col, param_idx));
                 query_values.push(v.clone());
-                param_idx += 1;
+                set_clauses.push(format!("{} = ${}", quote_ident(col), query_values.len()));
             }
         }
 
-        let mut where_clauses = Vec::new();
-        let pk_cols = M::primary_key_columns();
-        let pk_vals = self.inner.primary_key_values();
-
-        for (i, col) in pk_cols.iter().enumerate() {
-            where_clauses.push(format!("{} = ${}", col, param_idx));
-            query_values.push(pk_vals[i].clone());
-            param_idx += 1;
-        }
+        let where_clause = pk_where(M::primary_key_columns(), query_values.len() + 1);
+        query_values.extend(self.inner.primary_key_values());
 
         let query = format!(
             "UPDATE {} SET {} WHERE {} RETURNING {}",
-            M::table_name(),
+            quote_table(M::table_name()),
             set_clauses.join(", "),
-            where_clauses.join(" AND "),
-            M::columns().join(", ")
+            where_clause,
+            quoted_list(M::columns())
         );
 
+        debug_check_placeholders(&query, query_values.len());
         let params: Vec<&dyn chopin_pg::types::ToSql> =
             query_values.iter().map(|v| v as _).collect();
         let rows = executor.query(&query, &params)?;
@@ -219,5 +237,65 @@ impl<M: Model> ActiveModel<M> {
 impl<M: Model> From<M> for ActiveModel<M> {
     fn from(model: M) -> Self {
         ActiveModel::from_model(model)
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+mod tests {
+    use super::*;
+    use crate as chopin_orm;
+    use crate::{MockExecutor, mock_row};
+
+    #[derive(crate::Model, Debug, Clone, PartialEq)]
+    #[model(table_name = "user")]
+    pub struct Account {
+        #[model(primary_key)]
+        pub id: i32,
+        pub order: i32,
+        pub r#type: String,
+    }
+    impl crate::Validate for Account {}
+
+    #[test]
+    fn test_active_model_update_quotes_and_validates_columns() {
+        let mut mock = MockExecutor::new();
+        mock.push_result(vec![mock_row!("id" => 1, "order" => 2, "type" => "t")]);
+        let mut am = ActiveModel::from_model(Account {
+            id: 1,
+            order: 1,
+            r#type: "t".into(),
+        });
+        am.set("order", 2);
+        am.update(&mut mock).unwrap();
+        assert_eq!(
+            mock.executed_queries[0].0,
+            r#"UPDATE "user" SET "order" = $1 WHERE "id" = $2 RETURNING "id", "order", "type""#
+        );
+        assert_eq!(am.inner.order, 2);
+
+        am.set("order; DROP TABLE x", 3);
+        assert!(am.update(&mut mock).is_err());
+        assert_eq!(mock.executed_queries.len(), 1);
+    }
+
+    #[test]
+    fn test_active_model_insert_sql() {
+        let mut mock = MockExecutor::new();
+        mock.push_result(vec![mock_row!("id" => 4, "order" => 9, "type" => "x")]);
+        let mut am = ActiveModel::new_insert(Account {
+            id: 0,
+            order: 0,
+            r#type: String::new(),
+        });
+        am.set("order", 9);
+        am.set("type", "x");
+        am.save(&mut mock).unwrap();
+        assert_eq!(
+            mock.executed_queries[0].0,
+            r#"INSERT INTO "user" ("order", "type") VALUES ($1, $2) RETURNING "id", "order", "type""#
+        );
+        assert_eq!(am.inner.id, 4);
+        assert!(!am.is_new());
     }
 }

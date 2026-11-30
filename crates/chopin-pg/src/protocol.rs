@@ -1,6 +1,6 @@
 //! PostgreSQL v3 Wire Protocol message definitions.
 //!
-//! Reference: https://www.postgresql.org/docs/current/protocol-message-formats.html
+//! Reference: <https://www.postgresql.org/docs/current/protocol-message-formats.html>
 
 /// Frontend (client → server) message types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

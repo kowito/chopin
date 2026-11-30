@@ -19,7 +19,7 @@
 //! ```
 // src/middleware.rs
 
-/// Marker trait for role types used with [`require_role_middleware`].
+/// Marker trait for role types used with [`require_role_middleware!`](crate::require_role_middleware).
 pub trait Role: PartialEq {}
 
 /// Implemented by claims types that can be checked for a specific role.
@@ -49,7 +49,7 @@ pub trait ScopeCheck {
 /// Generate a zero-allocation middleware function that requires a specific role.
 ///
 /// The generated function reads the `Authorization: Bearer <token>` header,
-/// decodes the JWT using the global [`JwtManager`], and calls `$has_role_fn` on
+/// decodes the JWT using the global [`JwtManager`](crate::JwtManager), and calls `$has_role_fn` on
 /// the decoded claims. Responds with:
 /// - `401` – missing or invalid token.
 /// - `403` – authenticated but wrong role.
@@ -80,7 +80,7 @@ macro_rules! require_role_middleware {
             let token = (0..ctx.req.header_count as usize).find_map(|i| {
                 let (k, v) = ctx.req.headers[i];
                 if k.eq_ignore_ascii_case("Authorization") {
-                    v.strip_prefix("Bearer ")
+                    $crate::extractor::bearer_token(v)
                 } else {
                     None
                 }
@@ -127,7 +127,7 @@ macro_rules! require_scope_middleware {
             let token = (0..ctx.req.header_count as usize).find_map(|i| {
                 let (k, v) = ctx.req.headers[i];
                 if k.eq_ignore_ascii_case("Authorization") {
-                    v.strip_prefix("Bearer ")
+                    $crate::extractor::bearer_token(v)
                 } else {
                     None
                 }

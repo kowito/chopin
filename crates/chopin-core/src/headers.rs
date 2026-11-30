@@ -96,11 +96,24 @@ impl IntoHeaderValue for &'static str {
 }
 
 /// Owned `String` → `Inline` when short, otherwise `Heap`.
+///
+/// Owned values typically carry runtime data (redirect targets, file names,
+/// user input), so CR, LF and NUL are replaced with spaces: written verbatim
+/// they would let that data inject extra header lines or a whole response.
 impl IntoHeaderValue for String {
     #[inline]
     fn into_header_value(self) -> HeaderValue {
-        HeaderValue::from_owned(self)
+        HeaderValue::from_owned(neutralize_line_breaks(self))
     }
+}
+
+/// Replace CR, LF and NUL with spaces (no allocation in the common case).
+#[inline]
+fn neutralize_line_breaks(s: String) -> String {
+    if memchr::memchr3(b'\r', b'\n', 0, s.as_bytes()).is_none() {
+        return s;
+    }
+    s.replace(['\r', '\n', '\0'], " ")
 }
 
 // Numeric types ---------------------------------------------------------------
@@ -228,6 +241,20 @@ impl Headers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_owned_values_cannot_inject_header_lines() {
+        let v = String::from("/next\r\nSet-Cookie: session=evil\r\n\r\n<html>").into_header_value();
+        assert!(!v.as_str().contains(['\r', '\n']));
+        assert_eq!(v.as_str(), "/next  Set-Cookie: session=evil    <html>");
+        let nul = String::from("a\0b").into_header_value();
+        assert_eq!(nul.as_str(), "a b");
+        // Ordinary values are untouched.
+        assert_eq!(
+            String::from("text/html").into_header_value().as_str(),
+            "text/html"
+        );
+    }
 
     #[test]
     fn test_inline_headers_no_spill() {

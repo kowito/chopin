@@ -374,7 +374,7 @@ router.layer(logging);
 Apply to a subtree of routes:
 
 ```rust
-router.use_middleware("/admin", require_admin);
+router.layer_path("/admin", require_admin);
 ```
 
 ### Middleware with the macro router
@@ -711,7 +711,7 @@ fn claims_has_role(claims: &Claims, required: &AppRole) -> bool {
 require_role_middleware!(require_admin, Claims, AppRole::Admin, claims_has_role);
 
 // Register as route middleware:
-router.use_middleware("/admin", require_admin);
+router.layer_path("/admin", require_admin);
 ```
 
 ### `StandardClaims<R>` — zero-boilerplate claims
@@ -881,7 +881,7 @@ fn show_user(ctx: Context) -> Response {
         Ok(v)  => v,
         Err(r) => return r,
     };
-    match User::find_by_id(chopin_pg::pool(), id) {
+    match User::find().filter(UserColumn::id.eq(id)).one(chopin_pg::pool()) {
         Ok(Some(u)) => Response::json(&u),
         Ok(None)    => Response::new(404),
         Err(_)      => Response::new(500),

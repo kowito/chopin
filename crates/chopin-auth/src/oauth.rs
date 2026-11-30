@@ -15,7 +15,7 @@ use serde::Serialize;
 
 /// Generate a cryptographically random code-verifier string (43–128 chars, RFC 7636 §4.1).
 ///
-/// Uses the OS CSPRNG (`/dev/urandom` on Unix).
+/// Uses the OS CSPRNG.
 pub fn code_verifier() -> String {
     let mut buf = [0u8; 32];
     getrandom(&mut buf);
@@ -60,7 +60,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
     // Process each 512-bit block
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -119,11 +119,10 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Fill buffer from OS CSPRNG.
+/// Fill buffer from the OS CSPRNG (works on every platform, unlike reading
+/// `/dev/urandom`, which panicked on Windows).
 fn getrandom(buf: &mut [u8]) {
-    use std::io::Read;
-    let mut f = std::fs::File::open("/dev/urandom").expect("cannot open /dev/urandom");
-    f.read_exact(buf).expect("cannot read /dev/urandom");
+    crate::crypto::fill_random(buf);
 }
 
 /// Base64url-encode (no padding) per RFC 4648 §5.
@@ -260,6 +259,13 @@ pub struct TokenPair {
 /// `access_claims` and `refresh_claims` should differ in `exp` (and optionally
 /// scope/audience). The `expires_in` value in the returned [`TokenPair`] is
 /// the access-token TTL in seconds.
+///
+/// The refresh token is signed with [`JwtManager::encode_refresh`], so it is
+/// rejected by [`JwtManager::decode`] (and by the `Auth<T>` extractor and the
+/// role/scope middleware): verify it with [`JwtManager::decode_refresh`], or
+/// with [`JwtManager::consume_refresh`] when rotating, which also revokes it
+/// atomically so a replayed token is refused. Give both tokens distinct
+/// `jti`s.
 pub fn token_pair<A: Serialize, R: Serialize>(
     manager: &JwtManager,
     access_claims: &A,
@@ -267,7 +273,7 @@ pub fn token_pair<A: Serialize, R: Serialize>(
     access_ttl_secs: u64,
 ) -> Result<TokenPair, AuthError> {
     let access_token = manager.encode(access_claims)?;
-    let refresh_token = manager.encode(refresh_claims)?;
+    let refresh_token = manager.encode_refresh(refresh_claims)?;
     Ok(TokenPair {
         access_token,
         refresh_token,

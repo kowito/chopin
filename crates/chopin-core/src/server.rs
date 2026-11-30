@@ -33,9 +33,11 @@ use crate::error::ChopinError;
 use crate::router::Router;
 use crate::syscalls::{self};
 use crate::worker::Worker;
-use std::sync::Arc;
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 /// High-level application builder for Chopin.
 ///
@@ -62,6 +64,8 @@ use std::thread;
 pub struct Chopin {
     router: Router,
     max_request_size: Option<usize>,
+    timeouts: Timeouts,
+    port_sharing: bool,
     worker_init: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -77,6 +81,8 @@ impl Chopin {
         Self {
             router: Router::new(),
             max_request_size: None,
+            timeouts: Timeouts::default(),
+            port_sharing: false,
             worker_init: None,
         }
     }
@@ -123,11 +129,12 @@ impl Chopin {
     ///
     /// Unlike [`layer`](Self::layer), this accepts closures that capture environment
     /// (e.g. `Arc<T>` state, config values). Call `next(ctx)` to continue processing,
-    /// or return a [`Response`] directly to short-circuit.
+    /// or return a [`Response`](crate::http::Response) directly to short-circuit.
     ///
-    /// The closure is registered before `mount_all_routes()` builds the fast-table,
-    /// so call `.layer_fn()` **before** `.mount_all_routes()` — or add it to the
-    /// `Router` directly after `.mount_all_routes()` and call `.router.finalize()` again.
+    /// It may be called before or after `.mount_all_routes()` (chains are built
+    /// when the server starts). Global middleware — fn pointers from
+    /// [`layer`](Self::layer) and closures from `layer_fn` alike — runs in
+    /// registration order: the first one registered is the outermost.
     ///
     /// # Example
     ///
@@ -232,6 +239,7 @@ impl Chopin {
     ///
     /// Requests exceeding this are rejected with `413 Content Too Large`.
     /// Defaults to 4 MiB (overridable via `CHOPIN_MAX_REQUEST_SIZE` env var).
+    /// See [`Server::with_max_request_size`] for how it bounds memory.
     ///
     /// # Example
     ///
@@ -247,9 +255,35 @@ impl Chopin {
         self
     }
 
+    /// Allow sharing the port with other processes; see
+    /// [`Server::with_port_sharing`].
+    pub fn with_port_sharing(mut self, enabled: bool) -> Self {
+        self.port_sharing = enabled;
+        self
+    }
+
+    /// Idle timeout; see [`Server::with_idle_timeout`].
+    pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.timeouts.idle = Some(timeout);
+        self
+    }
+
+    /// Request-head timeout; see [`Server::with_header_timeout`].
+    pub fn with_header_timeout(mut self, timeout: Duration) -> Self {
+        self.timeouts.header = Some(timeout);
+        self
+    }
+
+    /// Shutdown drain timeout; see [`Server::with_drain_timeout`].
+    pub fn with_drain_timeout(mut self, timeout: Duration) -> Self {
+        self.timeouts.drain = Some(timeout);
+        self
+    }
+
     /// Start the server, binding to `host_port` (e.g. `"0.0.0.0:8080"`).
     pub fn serve(self, host_port: &str) -> crate::error::ChopinResult<()> {
-        let mut server = Server::bind(host_port);
+        let mut server = Server::bind(host_port).with_port_sharing(self.port_sharing);
+        server.timeouts = self.timeouts;
         if let Some(size) = self.max_request_size {
             server = server.with_max_request_size(size);
         }
@@ -269,7 +303,10 @@ impl Chopin {
         cert_path: &str,
         key_path: &str,
     ) -> crate::error::ChopinResult<()> {
-        let mut server = Server::bind(host_port).with_tls(cert_path, key_path)?;
+        let mut server = Server::bind(host_port)
+            .with_port_sharing(self.port_sharing)
+            .with_tls(cert_path, key_path)?;
+        server.timeouts = self.timeouts;
         if let Some(size) = self.max_request_size {
             server = server.with_max_request_size(size);
         }
@@ -308,8 +345,12 @@ pub struct Server {
     /// iteration.  0 = unlimited (default).
     max_pipeline_depth: u32,
     /// Maximum allowed request size (headers + body) in bytes.
-    /// `None` means use the worker default (1 MiB / env override).
+    /// `None` means use the worker default (4 MiB / env override).
     max_request_size: Option<usize>,
+    /// Connection timeouts (`None`: worker default / env override).
+    timeouts: Timeouts,
+    /// Let another process listen on the same port (see `with_port_sharing`).
+    port_sharing: bool,
     /// Optional callback invoked once per worker thread at startup.
     /// Used to initialise per-thread resources (e.g. database pools).
     worker_init: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -325,6 +366,8 @@ impl Server {
             workers: num_cpus::get(),
             max_pipeline_depth: 0,
             max_request_size: None,
+            timeouts: Timeouts::default(),
+            port_sharing: false,
             worker_init: None,
             #[cfg(feature = "tls")]
             tls_config: None,
@@ -378,8 +421,15 @@ impl Server {
 
     /// Override the maximum allowed request size (headers + body combined) in bytes.
     ///
-    /// Requests that exceed this limit are rejected with `413 Content Too Large`.
+    /// Requests that exceed this limit are rejected with `413 Content Too Large`
+    /// (`431` when the header section alone is too large; it is also capped at
+    /// 64 KiB), after which the connection is closed.
     /// Defaults to 4 MiB (overridable via the `CHOPIN_MAX_REQUEST_SIZE` env var).
+    ///
+    /// A request is buffered in full before its handler runs, so this is also
+    /// the most a single connection's read buffer can grow to: it starts at
+    /// 32 KiB, grows on demand while a large request arrives, and shrinks
+    /// back once the request has been handled.
     ///
     /// # Example
     ///
@@ -391,6 +441,52 @@ impl Server {
     /// ```
     pub fn with_max_request_size(mut self, bytes: usize) -> Self {
         self.max_request_size = Some(bytes);
+        self
+    }
+
+    /// Close a connection that makes no progress for `timeout`: a keep-alive
+    /// connection waiting for its next request, a stalled request body
+    /// (answered with `408 Request Timeout`), or a client that stopped
+    /// reading its response.  Defaults to 30 s (overridable via the
+    /// `CHOPIN_IDLE_TIMEOUT_MS` env var).  Timeouts have a resolution of
+    /// 100 ms.
+    pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.timeouts.idle = Some(timeout);
+        self
+    }
+
+    /// Require the head of every request (request line and header fields) to
+    /// arrive within `timeout` of its first byte — however steadily it
+    /// trickles in — or answer `408 Request Timeout` and close: a defence
+    /// against slowloris-style clients.  Defaults to 15 s (overridable via
+    /// the `CHOPIN_HEADER_TIMEOUT_MS` env var).
+    pub fn with_header_timeout(mut self, timeout: Duration) -> Self {
+        self.timeouts.header = Some(timeout);
+        self
+    }
+
+    /// On shutdown (SIGINT / SIGTERM) the server stops accepting, closes idle
+    /// connections and lets in-flight requests finish; after `timeout` the
+    /// workers exit regardless.  Defaults to 30 s (overridable via the
+    /// `CHOPIN_DRAIN_TIMEOUT_MS` env var).
+    pub fn with_drain_timeout(mut self, timeout: Duration) -> Self {
+        self.timeouts.drain = Some(timeout);
+        self
+    }
+
+    /// Allow other processes to listen on the same port.
+    ///
+    /// Workers listen with `SO_REUSEPORT`, which on its own would let a
+    /// second server started on an occupied port (a stale instance, another
+    /// app) bind without error and silently take a share of the connections.
+    /// So by default [`serve`](Server::serve) first checks that nothing else
+    /// listens on the address and fails with `AddrInUse` if something does.
+    ///
+    /// Enable this for a zero-downtime handover, where the new process binds
+    /// while the old one still serves and the old one then shuts down.  The
+    /// kernel only lets processes of the same user share a port.
+    pub fn with_port_sharing(mut self, enabled: bool) -> Self {
+        self.port_sharing = enabled;
         self
     }
 
@@ -410,59 +506,74 @@ impl Server {
     #[cfg(feature = "tls")]
     pub fn with_tls(mut self, cert_path: &str, key_path: &str) -> crate::error::ChopinResult<Self> {
         let cfg = crate::tls::TlsServerConfig::from_pem_files(cert_path, key_path)
-            .map_err(|e| crate::error::ChopinError::Other(e))?;
+            .map_err(crate::error::ChopinError::Other)?;
         self.tls_config = Some(cfg);
         Ok(self)
     }
 
     /// Start the server with the provided router. Spawns one thread per worker,
     /// each pinned to a CPU core, and blocks until shutdown.
+    ///
+    /// Every worker's listening socket is bound before any worker starts, so
+    /// an invalid or unresolvable address, or a port already in use (also by
+    /// another `SO_REUSEPORT` server, unless
+    /// [`with_port_sharing`](Server::with_port_sharing) is enabled), is
+    /// returned as an error instead of leaving a server that listens nowhere.
+    /// The address may be an IPv4 or IPv6 literal (`"[::1]:8080"`) or a host
+    /// name (`"localhost:8080"`; an IPv4 address is preferred when the name
+    /// has several).  Port `0` picks a free port, shared by all workers.
+    ///
+    /// The first `serve` in a process installs a SIGINT/SIGTERM handler that
+    /// gracefully shuts down every server in the process.
     pub fn serve(self, mut router: Router) -> crate::error::ChopinResult<()> {
+        // The io_uring event loop does not implement TLS: refuse rather than
+        // silently serve plaintext on a server configured for TLS.
+        #[cfg(all(target_os = "linux", feature = "io-uring", feature = "tls"))]
+        if self.tls_config.is_some() {
+            return Err(crate::error::ChopinError::Other(
+                "TLS is not supported with the `io-uring` feature; build without \
+                 `io-uring` to serve TLS"
+                    .into(),
+            ));
+        }
+
         // Sort children at every trie level for binary-search matching.
         router.finalize();
 
-        let core_ids = core_affinity::get_core_ids().unwrap_or_default();
-        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let workers = self.workers.max(1);
+        let listeners = bind_listeners(&self.host_port, workers, self.port_sharing)?;
+        let shutdown_flag = shutdown_flag()?;
 
-        let shutdown_signal = shutdown_flag.clone();
-        ctrlc::set_handler(move || {
-            tracing::info!("Shutdown signal received — draining connections");
-            shutdown_signal.store(true, Ordering::Release);
-        })
-        .map_err(|e| ChopinError::Other(format!("Failed to set Ctrl-C handler: {e}")))?;
+        let core_ids = core_affinity::get_core_ids().unwrap_or_default();
 
         let mut worker_metrics: Vec<Arc<crate::metrics::WorkerMetrics>> =
-            Vec::with_capacity(self.workers);
-        for _ in 0..self.workers {
+            Vec::with_capacity(workers);
+        for _ in 0..workers {
             worker_metrics.push(Arc::new(crate::metrics::WorkerMetrics::new()));
         }
 
         // Register metrics globally so /metrics and /health handlers can read them.
         crate::metrics::register_global_metrics(Arc::new(worker_metrics.clone()));
 
-        let Parts { host, port } = parse_host_port(&self.host_port)?;
-
         tracing::info!(
             address = %self.host_port,
-            workers = self.workers,
+            workers,
             "Chopin server starting"
         );
 
-        let mut handles: Vec<thread::JoinHandle<()>> = Vec::with_capacity(self.workers);
-        for (i, metrics_worker) in worker_metrics.iter().enumerate().take(self.workers) {
-            let core_id = core_ids.get(i % core_ids.len()).copied();
+        let mut handles: Vec<thread::JoinHandle<()>> = Vec::with_capacity(workers);
+        for (i, (metrics_worker, listener)) in worker_metrics.iter().zip(listeners).enumerate() {
+            let core_id = (!core_ids.is_empty()).then(|| core_ids[i % core_ids.len()]);
             let router_clone = router.clone();
             let shutdown = shutdown_flag.clone();
             let metrics_worker = metrics_worker.clone();
-
-            let host_clone = host.clone();
-            let port_clone = port;
 
             #[cfg(feature = "tls")]
             let tls_clone = self.tls_config.clone();
 
             let max_pipeline_depth_clone = self.max_pipeline_depth;
             let max_request_size_clone = self.max_request_size;
+            let timeouts = self.timeouts;
             let worker_init_clone = self.worker_init.clone();
 
             let handle = thread::Builder::new()
@@ -479,31 +590,30 @@ impl Server {
 
                     tracing::debug!(worker_id = i, "Worker thread started");
 
-                    // Create dedicated SO_REUSEPORT listener for this worker
-                    match syscalls::create_listen_socket_reuseport(&host_clone, port_clone) {
-                        Ok(listen_fd) => {
-                            let mut worker =
-                                Worker::new(i, router_clone, metrics_worker, listen_fd);
-                            #[cfg(feature = "tls")]
-                            if let Some(cfg) = tls_clone {
-                                worker.set_tls_config(cfg);
-                            }
-                            if max_pipeline_depth_clone > 0 {
-                                worker.set_max_pipeline_depth(max_pipeline_depth_clone);
-                            }
-                            if let Some(max_req) = max_request_size_clone {
-                                worker.set_max_request_size(max_req);
-                            }
-                            if let Err(e) = worker.run(shutdown) {
-                                tracing::error!(worker_id = i, error = %e, "Worker exited with error");
-                            }
-                            unsafe {
-                                libc::close(listen_fd);
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!(worker_id = i, error = %e, "Failed to create listen socket");
-                        }
+                    // The worker owns (and eventually closes) its listener.
+                    let mut worker =
+                        Worker::new(i, router_clone, metrics_worker, listener.into_raw());
+                    #[cfg(feature = "tls")]
+                    if let Some(cfg) = tls_clone {
+                        worker.set_tls_config(cfg);
+                    }
+                    if max_pipeline_depth_clone > 0 {
+                        worker.set_max_pipeline_depth(max_pipeline_depth_clone);
+                    }
+                    if let Some(max_req) = max_request_size_clone {
+                        worker.set_max_request_size(max_req);
+                    }
+                    if let Some(t) = timeouts.idle {
+                        worker.set_idle_timeout(t);
+                    }
+                    if let Some(t) = timeouts.header {
+                        worker.set_header_timeout(t);
+                    }
+                    if let Some(t) = timeouts.drain {
+                        worker.set_drain_timeout(t);
+                    }
+                    if let Err(e) = worker.run(shutdown) {
+                        tracing::error!(worker_id = i, error = %e, "Worker exited with error");
                     }
                 })
                 .map_err(ChopinError::from)?;
@@ -518,6 +628,98 @@ impl Server {
         tracing::info!("All workers stopped — server shutdown complete");
         Ok(())
     }
+}
+
+/// Optional connection timeouts (`None`: the worker default / env override).
+#[derive(Clone, Copy, Default)]
+struct Timeouts {
+    idle: Option<Duration>,
+    header: Option<Duration>,
+    drain: Option<Duration>,
+}
+
+/// The process-wide shutdown flag, set on SIGINT / SIGTERM.  The handler is
+/// installed once, by the first `serve` (a signal handler is process-wide and
+/// can only be installed once); later servers share it.
+fn shutdown_flag() -> crate::error::ChopinResult<Arc<AtomicBool>> {
+    static FLAG: OnceLock<Result<Arc<AtomicBool>, String>> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        let flag = Arc::new(AtomicBool::new(false));
+        let signal = flag.clone();
+        ctrlc::set_handler(move || {
+            tracing::info!("Shutdown signal received — draining connections");
+            signal.store(true, Ordering::Release);
+        })
+        .map(|()| flag)
+        .map_err(|e| format!("Failed to set Ctrl-C handler: {e}"))
+    })
+    .clone()
+    .map_err(ChopinError::Other)
+}
+
+/// A listening socket, closed on drop unless handed over with `into_raw`.
+struct Listener(i32);
+
+impl Listener {
+    fn into_raw(self) -> i32 {
+        let fd = self.0;
+        std::mem::forget(self);
+        fd
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+/// Resolve `host_port` and bind one `SO_REUSEPORT` listener per worker.
+///
+/// Unless `port_sharing` is set, first bind a plain listener (no
+/// `SO_REUSEPORT`) and drop it: that fails with `AddrInUse` if any other
+/// socket listens on the address, which the `SO_REUSEPORT` binds alone
+/// would not report.
+fn bind_listeners(
+    host_port: &str,
+    count: usize,
+    port_sharing: bool,
+) -> crate::error::ChopinResult<Vec<Listener>> {
+    let context =
+        |e: io::Error| ChopinError::Io(io::Error::new(e.kind(), format!("{host_port}: {e}")));
+    let Parts { host, port } = parse_host_port(host_port)?;
+    let mut addr = syscalls::resolve_listen_addr(&host, port).map_err(context)?;
+    if !port_sharing && addr.port() != 0 {
+        std::net::TcpListener::bind(addr).map_err(|e| {
+            if e.kind() == io::ErrorKind::AddrInUse {
+                ChopinError::Io(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{host_port}: address already in use by another listener \
+                         (Server::with_port_sharing(true) shares it deliberately)"
+                    ),
+                ))
+            } else {
+                context(e)
+            }
+        })?;
+    }
+    let mut listeners = Vec::with_capacity(count);
+    for _ in 0..count {
+        let fd = syscalls::create_listen_socket_reuseport_addr(&addr).map_err(|e| match e {
+            ChopinError::Io(e) => context(e),
+            other => other,
+        })?;
+        let listener = Listener(fd);
+        if addr.port() == 0 {
+            // Let every worker listen on the port the kernel picked.
+            addr.set_port(syscalls::local_port(listener.0).map_err(context)?);
+        }
+        listeners.push(listener);
+    }
+    Ok(listeners)
 }
 
 struct Parts {

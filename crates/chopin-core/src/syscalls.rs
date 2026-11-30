@@ -13,361 +13,214 @@ use std::io;
 use std::mem;
 use std::ptr;
 
+// ---- Clock ----
+
+/// Milliseconds on a cheap monotonic clock (arbitrary origin), read once
+/// per event-loop iteration: `CLOCK_MONOTONIC_COARSE` on Linux (a vDSO read
+/// of the last tick, ~1–4 ms resolution), `CLOCK_MONOTONIC_RAW_APPROX` on
+/// macOS (~6 ns), `CLOCK_MONOTONIC` elsewhere.
+#[inline]
+pub fn monotonic_ms() -> u64 {
+    #[cfg(target_os = "linux")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_COARSE;
+    #[cfg(target_os = "macos")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW_APPROX;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid out-pointer; a monotonic clock cannot fail.
+    unsafe { libc::clock_gettime(CLOCK, &mut ts) };
+    ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
+}
+
 // ---- Socket Operations ----
+
+/// Resolve a listen address given as host and port.
+///
+/// `host` may be an IPv4 or IPv6 literal (with or without the brackets of
+/// the `[::1]:port` notation) or a host name, which is resolved; when a name
+/// resolves to several addresses an IPv4 one is preferred (`localhost` binds
+/// `127.0.0.1`).
+pub fn resolve_listen_addr(host: &str, port: u16) -> io::Result<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let addrs: Vec<std::net::SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{host}: no address to listen on"),
+            )
+        })
+}
 
 /// Create a non-blocking TCP server socket with SO_REUSEPORT (crucial for per-core binding)
 pub fn create_listen_socket(host: &str, port: u16) -> ChopinResult<c_int> {
-    let addr_str = format!("{}:{}", host, port);
-    let addr: std::net::SocketAddr = addr_str
-        .parse()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-
-    let is_ipv6 = matches!(addr, std::net::SocketAddr::V6(_));
-    let domain = if is_ipv6 {
-        libc::AF_INET6
-    } else {
-        libc::AF_INET
-    };
-
-    #[cfg(target_os = "linux")]
-    unsafe {
-        // 1. Create socket
-        let fd = libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0);
-        if fd < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-
-        // 2. Set SO_REUSEPORT to allow multiple workers to bind to the same port
-        let optval: c_int = 1;
-        if libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_REUSEPORT,
-            &optval as *const _ as *const c_void,
-            mem::size_of_val(&optval) as socklen_t,
-        ) < 0
-        {
-            let err = io::Error::last_os_error();
-            libc::close(fd);
-            return Err(err.into());
-        }
-
-        // 3. Bind
-        match addr {
-            std::net::SocketAddr::V4(a) => {
-                let sin = libc::sockaddr_in {
-                    sin_family: libc::AF_INET as libc::sa_family_t,
-                    sin_port: a.port().to_be(),
-                    sin_addr: libc::in_addr {
-                        s_addr: u32::from_ne_bytes(a.ip().octets()),
-                    },
-                    sin_zero: [0; 8],
-                };
-                if libc::bind(
-                    fd,
-                    &sin as *const _ as *const libc::sockaddr,
-                    mem::size_of_val(&sin) as socklen_t,
-                ) < 0
-                {
-                    let err = io::Error::last_os_error();
-                    libc::close(fd);
-                    return Err(err.into());
-                }
-            }
-            std::net::SocketAddr::V6(a) => {
-                let sin6 = libc::sockaddr_in6 {
-                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
-                    sin6_port: a.port().to_be(),
-                    sin6_flowinfo: a.flowinfo(),
-                    sin6_addr: libc::in6_addr {
-                        s6_addr: a.ip().octets(),
-                    },
-                    sin6_scope_id: a.scope_id(),
-                };
-                if libc::bind(
-                    fd,
-                    &sin6 as *const _ as *const libc::sockaddr,
-                    mem::size_of_val(&sin6) as socklen_t,
-                ) < 0
-                {
-                    let err = io::Error::last_os_error();
-                    libc::close(fd);
-                    return Err(err.into());
-                }
-            }
-        }
-
-        // 4. Listen
-        // SOMAXCONN in linux is usually 4096. We queue aggressively.
-        if libc::listen(fd, libc::SOMAXCONN) < 0 {
-            let err = io::Error::last_os_error();
-            libc::close(fd);
-            return Err(err.into());
-        }
-
-        Ok(fd)
-    }
-
-    #[cfg(target_os = "macos")]
-    unsafe {
-        // 1. Create socket
-        let fd = libc::socket(domain, libc::SOCK_STREAM, 0);
-        if fd < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-
-        // Set non-blocking manually
-        let flags = libc::fcntl(fd, libc::F_GETFL, 0);
-        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-            let err = io::Error::last_os_error();
-            libc::close(fd);
-            return Err(err.into());
-        }
-
-        // 2. Set SO_REUSEPORT to allow multiple workers to bind to the same port
-        let optval: c_int = 1;
-        if libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_REUSEPORT,
-            &optval as *const _ as *const c_void,
-            mem::size_of_val(&optval) as socklen_t,
-        ) < 0
-        {
-            let err = io::Error::last_os_error();
-            libc::close(fd);
-            return Err(err.into());
-        }
-
-        // 3. Bind
-        match addr {
-            std::net::SocketAddr::V4(a) => {
-                let sin = libc::sockaddr_in {
-                    sin_len: mem::size_of::<libc::sockaddr_in>() as u8,
-                    sin_family: libc::AF_INET as libc::sa_family_t,
-                    sin_port: a.port().to_be(),
-                    sin_addr: libc::in_addr {
-                        s_addr: u32::from_ne_bytes(a.ip().octets()),
-                    },
-                    sin_zero: [0; 8],
-                };
-                if libc::bind(
-                    fd,
-                    &sin as *const _ as *const libc::sockaddr,
-                    mem::size_of_val(&sin) as socklen_t,
-                ) < 0
-                {
-                    let err = io::Error::last_os_error();
-                    libc::close(fd);
-                    return Err(err.into());
-                }
-            }
-            std::net::SocketAddr::V6(a) => {
-                let sin6 = libc::sockaddr_in6 {
-                    sin6_len: mem::size_of::<libc::sockaddr_in6>() as u8,
-                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
-                    sin6_port: a.port().to_be(),
-                    sin6_flowinfo: a.flowinfo(),
-                    sin6_addr: libc::in6_addr {
-                        s6_addr: a.ip().octets(),
-                    },
-                    sin6_scope_id: a.scope_id(),
-                };
-                if libc::bind(
-                    fd,
-                    &sin6 as *const _ as *const libc::sockaddr,
-                    mem::size_of_val(&sin6) as socklen_t,
-                ) < 0
-                {
-                    let err = io::Error::last_os_error();
-                    libc::close(fd);
-                    return Err(err.into());
-                }
-            }
-        }
-
-        // 4. Listen
-        if libc::listen(fd, libc::SOMAXCONN) < 0 {
-            let err = io::Error::last_os_error();
-            libc::close(fd);
-            return Err(err.into());
-        }
-
-        Ok(fd)
-    }
+    let addr = resolve_listen_addr(host, port)?;
+    listen_socket(&addr, false)
 }
 
 /// Create a maximally-optimized TCP listener with SO_REUSEPORT.
+///
+/// `host` is resolved like [`resolve_listen_addr`] does.
 ///
 /// Platform optimizations:
 /// - **Both**: SO_REUSEADDR, SO_REUSEPORT, TCP_NODELAY (inherited by accepted sockets)
 /// - **Linux**: SOCK_NONBLOCK (atomic), TCP_DEFER_ACCEPT, TCP_FASTOPEN
 /// - **macOS**: SO_NOSIGPIPE, TCP_FASTOPEN
 pub fn create_listen_socket_reuseport(host: &str, port: u16) -> ChopinResult<c_int> {
-    let addr_str = format!("{}:{}", host, port);
-    let addr: std::net::SocketAddr = addr_str
-        .parse()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid address"))?;
+    let addr = resolve_listen_addr(host, port)?;
+    create_listen_socket_reuseport_addr(&addr)
+}
 
-    let is_ipv6 = matches!(addr, std::net::SocketAddr::V6(_));
-    let domain = if is_ipv6 {
+/// [`create_listen_socket_reuseport`] for an already resolved address.
+pub fn create_listen_socket_reuseport_addr(addr: &std::net::SocketAddr) -> ChopinResult<c_int> {
+    listen_socket(addr, true)
+}
+
+/// Close-on-exec, non-blocking listener bound to `addr` with SO_REUSEPORT;
+/// `tuned` adds the latency options listed on
+/// [`create_listen_socket_reuseport`].
+fn listen_socket(addr: &std::net::SocketAddr, tuned: bool) -> ChopinResult<c_int> {
+    let domain = if addr.is_ipv6() {
         libc::AF_INET6
     } else {
         libc::AF_INET
     };
+    let one: c_int = 1;
+    let setopt = |fd: c_int, level: c_int, name: c_int, val: &c_int| unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            val as *const c_int as *const c_void,
+            mem::size_of::<c_int>() as socklen_t,
+        )
+    };
+    let fail = |fd: c_int| -> ChopinResult<c_int> {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        Err(err.into())
+    };
 
+    // 1. Non-blocking, close-on-exec socket (atomically where supported).
     #[cfg(target_os = "linux")]
-    unsafe {
-        // 1. Atomic non-blocking socket (saves 2 fcntl syscalls vs macOS path)
-        let fd = libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0);
-        if fd < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-
-        let one: c_int = 1;
-
-        // 2. SO_REUSEADDR + SO_REUSEPORT for per-worker binding
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_REUSEADDR,
-            &one as *const _ as *const c_void,
-            mem::size_of_val(&one) as socklen_t,
-        );
-        if libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_REUSEPORT,
-            &one as *const _ as *const c_void,
-            mem::size_of_val(&one) as socklen_t,
-        ) < 0
-        {
-            let err = io::Error::last_os_error();
-            libc::close(fd);
-            return Err(err.into());
-        }
-
-        // 3. TCP_NODELAY on listener — inherited by all accepted sockets (eliminates per-accept setsockopt)
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_NODELAY,
-            &one as *const _ as *const c_void,
-            mem::size_of_val(&one) as socklen_t,
-        );
-
-        // 4. TCP_DEFER_ACCEPT — kernel holds connection until data arrives (reduces idle accept wakeups)
-        let defer_secs: c_int = 1;
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_DEFER_ACCEPT,
-            &defer_secs as *const _ as *const c_void,
-            mem::size_of_val(&defer_secs) as socklen_t,
-        );
-
-        // 5. TCP_FASTOPEN — enable TFO with a queue of 256 pending connections
-        let tfo_queue: c_int = 256;
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_FASTOPEN,
-            &tfo_queue as *const _ as *const c_void,
-            mem::size_of_val(&tfo_queue) as socklen_t,
-        );
-
-        // 6. Bind
-        bind_addr(fd, &addr)?;
-
-        // 7. Listen with aggressive backlog
-        if libc::listen(fd, 8192) < 0 {
-            let err = io::Error::last_os_error();
-            libc::close(fd);
-            return Err(err.into());
-        }
-
-        Ok(fd)
+    let fd = unsafe {
+        libc::socket(
+            domain,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    #[cfg(not(target_os = "linux"))]
+    if set_nonblocking_cloexec(fd).is_err() {
+        return fail(fd);
     }
 
-    #[cfg(target_os = "macos")]
-    unsafe {
-        // 1. Create socket
-        let fd = libc::socket(domain, libc::SOCK_STREAM, 0);
-        if fd < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
+    // 2. SO_REUSEADDR + SO_REUSEPORT for per-worker binding
+    if tuned {
+        setopt(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, &one);
+    }
+    if setopt(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, &one) < 0 {
+        return fail(fd);
+    }
 
-        // 2. Set non-blocking (macOS lacks SOCK_NONBLOCK)
+    if tuned {
+        // 3. TCP_NODELAY on listener — inherited by accepted sockets
+        setopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, &one);
+        #[cfg(target_os = "linux")]
+        {
+            // TCP_DEFER_ACCEPT — kernel holds connection until data arrives (reduces idle accept wakeups)
+            setopt(fd, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, &1);
+            // TCP_FASTOPEN — enable TFO with a queue of 256 pending connections
+            setopt(fd, libc::IPPROTO_TCP, libc::TCP_FASTOPEN, &256);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // SO_NOSIGPIPE — prevent SIGPIPE on broken connections (macOS has no MSG_NOSIGNAL)
+            setopt(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, &one);
+            // TCP_FASTOPEN (macOS uses connectx-style TFO, value 0x105)
+            const TCP_FASTOPEN_MACOS: c_int = 0x105;
+            setopt(fd, libc::IPPROTO_TCP, TCP_FASTOPEN_MACOS, &one);
+        }
+    }
+
+    // 4. Bind (closes `fd` on failure)
+    bind_addr(fd, addr)?;
+
+    // 5. Listen with an aggressive backlog (capped by the kernel's somaxconn)
+    #[cfg(target_os = "linux")]
+    let backlog = if tuned { 8192 } else { libc::SOMAXCONN };
+    #[cfg(not(target_os = "linux"))]
+    let backlog = libc::SOMAXCONN;
+    if unsafe { libc::listen(fd, backlog) } < 0 {
+        return fail(fd);
+    }
+    Ok(fd)
+}
+
+/// `O_NONBLOCK` + `FD_CLOEXEC` for platforms without `SOCK_NONBLOCK` /
+/// `SOCK_CLOEXEC` / `accept4`.
+#[cfg(not(target_os = "linux"))]
+fn set_nonblocking_cloexec(fd: c_int) -> io::Result<()> {
+    unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL, 0);
         if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-            let err = io::Error::last_os_error();
-            libc::close(fd);
-            return Err(err.into());
+            return Err(io::Error::last_os_error());
         }
+        set_cloexec(fd)
+    }
+}
 
-        let one: c_int = 1;
-
-        // 3. SO_REUSEADDR + SO_REUSEPORT
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_REUSEADDR,
-            &one as *const _ as *const c_void,
-            mem::size_of_val(&one) as socklen_t,
-        );
-        if libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_REUSEPORT,
-            &one as *const _ as *const c_void,
-            mem::size_of_val(&one) as socklen_t,
-        ) < 0
-        {
-            let err = io::Error::last_os_error();
-            libc::close(fd);
-            return Err(err.into());
+/// Set `FD_CLOEXEC` on `fd`.
+#[allow(dead_code)]
+fn set_cloexec(fd: c_int) -> io::Result<()> {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD, 0);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
+            return Err(io::Error::last_os_error());
         }
+    }
+    Ok(())
+}
 
-        // 4. SO_NOSIGPIPE — prevent SIGPIPE on broken connections (macOS has no MSG_NOSIGNAL)
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_NOSIGPIPE,
-            &one as *const _ as *const c_void,
-            mem::size_of_val(&one) as socklen_t,
-        );
-
-        // 5. TCP_NODELAY on listener — inherited by accepted sockets
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_NODELAY,
-            &one as *const _ as *const c_void,
-            mem::size_of_val(&one) as socklen_t,
-        );
-
-        // 6. TCP_FASTOPEN (macOS uses connectx-style TFO, value 0x105)
-        const TCP_FASTOPEN_MACOS: c_int = 0x105;
-        let tfo_enable: c_int = 1;
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            TCP_FASTOPEN_MACOS,
-            &tfo_enable as *const _ as *const c_void,
-            mem::size_of_val(&tfo_enable) as socklen_t,
-        );
-
-        // 7. Bind
-        bind_addr(fd, &addr)?;
-
-        // 8. Listen
-        if libc::listen(fd, libc::SOMAXCONN) < 0 {
-            let err = io::Error::last_os_error();
-            libc::close(fd);
-            return Err(err.into());
+/// The local port a socket is bound to (to learn the port picked for `:0`).
+pub fn local_port(fd: c_int) -> io::Result<u16> {
+    unsafe {
+        let mut storage: libc::sockaddr_storage = mem::zeroed();
+        let mut len = mem::size_of::<libc::sockaddr_storage>() as socklen_t;
+        if libc::getsockname(fd, &mut storage as *mut _ as *mut libc::sockaddr, &mut len) < 0 {
+            return Err(io::Error::last_os_error());
         }
-
-        Ok(fd)
+        match storage.ss_family as c_int {
+            libc::AF_INET => {
+                let sin = &*(&storage as *const _ as *const libc::sockaddr_in);
+                Ok(u16::from_be(sin.sin_port))
+            }
+            libc::AF_INET6 => {
+                let sin6 = &*(&storage as *const _ as *const libc::sockaddr_in6);
+                Ok(u16::from_be(sin6.sin6_port))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not an inet socket",
+            )),
+        }
     }
 }
 
@@ -444,70 +297,91 @@ fn bind_addr(fd: c_int, addr: &std::net::SocketAddr) -> ChopinResult<()> {
     }
 }
 
-/// Accept a non-blocking connection
-pub fn accept_connection(listen_fd: c_int) -> ChopinResult<Option<c_int>> {
-    #[cfg(target_os = "linux")]
-    unsafe {
-        let fd = libc::accept4(
-            listen_fd,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            libc::SOCK_NONBLOCK,
-        );
+/// What to do after `accept` failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptError {
+    /// The connection died while queued (`ECONNABORTED`, `EPROTO`, ...):
+    /// skip it and keep accepting.
+    Skip,
+    /// Out of file descriptors or kernel memory (`EMFILE`, `ENFILE`,
+    /// `ENOBUFS`, `ENOMEM`): stop for now and retry shortly — the backlog is
+    /// not drained, and under edge-triggering no new event will say so.
+    Exhausted,
+    /// Anything else (e.g. the listener was closed): stop accepting.
+    Fatal,
+}
 
-        if fd < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::WouldBlock {
-                Ok(None)
-            } else {
-                Err(err.into())
-            }
-        } else {
-            // TCP_NODELAY is inherited from the listener socket
-            Ok(Some(fd))
-        }
+/// Classify an `accept` errno (see [`AcceptError`]).
+pub fn classify_accept_error(errno: i32) -> AcceptError {
+    match errno {
+        libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM => AcceptError::Exhausted,
+        // Errors of the queued connection itself (Linux passes pending network
+        // errors of the new socket on through accept()).
+        libc::ECONNABORTED
+        | libc::EPROTO
+        | libc::EPERM
+        | libc::ENETDOWN
+        | libc::ENOPROTOOPT
+        | libc::EHOSTDOWN
+        | libc::EHOSTUNREACH
+        | libc::ENETUNREACH
+        | libc::EOPNOTSUPP
+        | libc::ETIMEDOUT => AcceptError::Skip,
+        #[cfg(target_os = "linux")]
+        libc::ENONET => AcceptError::Skip,
+        _ => AcceptError::Fatal,
     }
+}
 
-    #[cfg(target_os = "macos")]
-    unsafe {
-        let fd = libc::accept(listen_fd, ptr::null_mut(), ptr::null_mut());
+/// Accept a connection as a non-blocking, close-on-exec socket.
+///
+/// `Ok(None)` when no connection is pending; `EINTR` is retried.  Errors
+/// are classified with [`classify_accept_error`].
+pub fn accept_connection(listen_fd: c_int) -> ChopinResult<Option<c_int>> {
+    loop {
+        #[cfg(target_os = "linux")]
+        let fd = unsafe {
+            libc::accept4(
+                listen_fd,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let fd = unsafe { libc::accept(listen_fd, ptr::null_mut(), ptr::null_mut()) };
 
         if fd < 0 {
             let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EWOULDBLOCK)
-                || err.kind() == io::ErrorKind::WouldBlock
-            {
-                Ok(None)
-            } else {
-                Err(err.into())
-            }
-        } else {
-            // Set O_NONBLOCK manually since macOS lacks accept4
-            let flags = libc::fcntl(fd, libc::F_GETFL, 0);
-            if flags < 0 {
-                let err = io::Error::last_os_error();
-                libc::close(fd);
-                return Err(err.into());
-            }
-            if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-                let err = io::Error::last_os_error();
-                libc::close(fd);
-                return Err(err.into());
-            }
-
-            // SO_NOSIGPIPE on accepted socket (macOS has no MSG_NOSIGNAL)
-            let one: c_int = 1;
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_NOSIGPIPE,
-                &one as *const _ as *const c_void,
-                mem::size_of_val(&one) as socklen_t,
-            );
-
-            // TCP_NODELAY is inherited from the listener socket
-            Ok(Some(fd))
+            return match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                _ if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
+                _ => Err(err.into()),
+            };
         }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            // No accept4: set O_NONBLOCK / FD_CLOEXEC by hand.
+            if let Err(err) = set_nonblocking_cloexec(fd) {
+                unsafe { libc::close(fd) };
+                return Err(err.into());
+            }
+            // SO_NOSIGPIPE on accepted socket (macOS has no MSG_NOSIGNAL)
+            #[cfg(target_os = "macos")]
+            unsafe {
+                let one: c_int = 1;
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_NOSIGPIPE,
+                    &one as *const _ as *const c_void,
+                    mem::size_of_val(&one) as socklen_t,
+                );
+            }
+        }
+        // TCP_NODELAY is inherited from the listener socket
+        return Ok(Some(fd));
     }
 }
 
@@ -555,7 +429,7 @@ pub use linux_epoll::*;
 #[cfg(target_os = "linux")]
 mod linux_epoll {
     use super::*;
-    pub use libc::{EPOLLET, EPOLLIN, EPOLLOUT, epoll_event};
+    pub use libc::{EPOLLERR, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP, epoll_event};
 
     pub struct Epoll {
         pub fd: c_int,
@@ -564,7 +438,7 @@ mod linux_epoll {
     impl Epoll {
         pub fn new() -> ChopinResult<Self> {
             unsafe {
-                let fd = libc::epoll_create1(0);
+                let fd = libc::epoll_create1(libc::EPOLL_CLOEXEC);
                 if fd < 0 {
                     return Err(io::Error::last_os_error().into());
                 }
@@ -652,7 +526,8 @@ pub use macos_epoll::*;
 mod macos_epoll {
     use super::*;
     use libc::{
-        EV_ADD, EV_CLEAR, EV_DELETE, EV_ENABLE, EVFILT_READ, EVFILT_WRITE, kevent, kqueue, timespec,
+        EV_ADD, EV_CLEAR, EV_DELETE, EV_ENABLE, EV_EOF, EV_ERROR, EV_RECEIPT, EVFILT_READ,
+        EVFILT_WRITE, kevent, kqueue, timespec,
     };
     use std::ptr;
 
@@ -665,6 +540,13 @@ mod macos_epoll {
 
     pub const EPOLLIN: i32 = 1;
     pub const EPOLLOUT: i32 = 4;
+    /// Reported (never registered) on a read event carrying `EV_EOF`: the
+    /// peer has shut down its sending side.
+    pub const EPOLLRDHUP: i32 = 0x2000;
+    /// Reported on an event carrying `EV_ERROR`.
+    pub const EPOLLERR: i32 = 8;
+    /// Not produced by kqueue (present for parity with Linux).
+    pub const EPOLLHUP: i32 = 0x10;
     pub const EPOLLET: i32 = 1 << 31;
 
     pub struct Epoll {
@@ -678,69 +560,101 @@ mod macos_epoll {
                 if fd < 0 {
                     return Err(io::Error::last_os_error().into());
                 }
+                if let Err(e) = set_cloexec(fd) {
+                    libc::close(fd);
+                    return Err(e.into());
+                }
                 Ok(Self { fd })
             }
         }
 
+        /// Register `fd` for the filters in `interests` (`EPOLLIN` →
+        /// `EVFILT_READ`, `EPOLLOUT` → `EVFILT_WRITE`).
         pub fn add(&self, fd: c_int, token: u64, interests: i32) -> ChopinResult<()> {
-            self.modify_kqueue(fd, token, interests, EV_ADD | EV_ENABLE | EV_CLEAR)
+            const ADD: u16 = EV_ADD | EV_ENABLE | EV_CLEAR;
+            let read = if (interests & EPOLLIN) != 0 { ADD } else { 0 };
+            let write = if (interests & EPOLLOUT) != 0 { ADD } else { 0 };
+            self.apply(fd, token, [read, write])
         }
 
+        /// Make the registered filters for `fd` exactly `interests`: filters
+        /// in `interests` are added (or updated), the others are deleted.
+        ///
+        /// kqueue keeps one knote per (fd, filter), so unlike `EPOLL_CTL_MOD`
+        /// adding `EVFILT_READ` alone would leave a previously registered
+        /// `EVFILT_WRITE` armed — producing a stream of spurious writable
+        /// events (each delivered separately from the read event).
         pub fn modify(&self, fd: c_int, token: u64, interests: i32) -> ChopinResult<()> {
-            self.modify_kqueue(fd, token, interests, EV_ADD | EV_ENABLE | EV_CLEAR)
+            self.set_interests(fd, token, interests)
         }
 
+        /// Remove both filters for `fd` (missing filters are not an error).
         pub fn delete(&self, fd: c_int) -> ChopinResult<()> {
-            self.modify_kqueue(fd, 0, EPOLLIN | EPOLLOUT, EV_DELETE)
+            self.apply(fd, 0, [EV_DELETE, EV_DELETE])
         }
 
-        fn modify_kqueue(
-            &self,
-            fd: c_int,
-            token: u64,
-            interests: i32,
-            action: u16,
-        ) -> ChopinResult<()> {
+        fn set_interests(&self, fd: c_int, token: u64, interests: i32) -> ChopinResult<()> {
+            const ADD: u16 = EV_ADD | EV_ENABLE | EV_CLEAR;
+            let read = if (interests & EPOLLIN) != 0 {
+                ADD
+            } else {
+                EV_DELETE
+            };
+            let write = if (interests & EPOLLOUT) != 0 {
+                ADD
+            } else {
+                EV_DELETE
+            };
+            self.apply(fd, token, [read, write])
+        }
+
+        /// Apply `[read_action, write_action]` in one `kevent` call
+        /// (an action of `0` leaves that filter untouched).
+        ///
+        /// `EV_RECEIPT` makes the kernel report a per-change status in the
+        /// eventlist (without draining pending events), so every change is
+        /// attempted and an `ENOENT` from deleting a filter that was never
+        /// registered can be told apart from a real failure.
+        fn apply(&self, fd: c_int, token: u64, actions: [u16; 2]) -> ChopinResult<()> {
+            let filters = [EVFILT_READ, EVFILT_WRITE];
             let mut changes = [unsafe { std::mem::zeroed::<kevent>() }; 2];
             let mut n = 0;
-
-            if (interests & EPOLLIN) != 0 || action == EV_DELETE {
+            for i in 0..2 {
+                if actions[i] == 0 {
+                    continue;
+                }
                 changes[n] = kevent {
                     ident: fd as usize,
-                    filter: EVFILT_READ,
-                    flags: action,
+                    filter: filters[i],
+                    flags: actions[i] | EV_RECEIPT,
                     fflags: 0,
                     data: 0,
                     udata: token as *mut c_void,
                 };
                 n += 1;
             }
+            let mut receipts = [unsafe { std::mem::zeroed::<kevent>() }; 2];
 
-            if (interests & EPOLLOUT) != 0 || action == EV_DELETE {
-                changes[n] = kevent {
-                    ident: fd as usize,
-                    filter: EVFILT_WRITE,
-                    flags: action,
-                    fflags: 0,
-                    data: 0,
-                    udata: token as *mut c_void,
-                };
-                n += 1;
-            }
-
-            unsafe {
-                // If action is DELETE, some filters might fail if they weren't added, ignore ENOENT equivalents
-                let res = libc::kevent(
+            let res = unsafe {
+                libc::kevent(
                     self.fd,
                     changes.as_ptr(),
                     n as c_int,
-                    ptr::null_mut(),
-                    0,
+                    receipts.as_mut_ptr(),
+                    n as c_int,
                     ptr::null(),
-                );
-
-                if res < 0 && action != EV_DELETE {
-                    return Err(io::Error::last_os_error().into());
+                )
+            };
+            if res < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            for r in &receipts[..res as usize] {
+                if (r.flags & EV_ERROR) != 0 && r.data != 0 {
+                    let errno = r.data as i32;
+                    let is_delete = actions[(r.filter == EVFILT_WRITE) as usize] == EV_DELETE;
+                    if !(is_delete && errno == libc::ENOENT) {
+                        return Err(io::Error::from_raw_os_error(errno).into());
+                    }
                 }
             }
             Ok(())
@@ -788,9 +702,15 @@ mod macos_epoll {
                     let mut ep_ev = 0;
                     if kevents[i].filter == EVFILT_READ {
                         ep_ev |= EPOLLIN;
+                        if (kevents[i].flags & EV_EOF) != 0 {
+                            ep_ev |= EPOLLRDHUP;
+                        }
                     }
                     if kevents[i].filter == EVFILT_WRITE {
                         ep_ev |= EPOLLOUT;
+                    }
+                    if (kevents[i].flags & EV_ERROR) != 0 {
+                        ep_ev |= EPOLLERR;
                     }
                     events[i] = epoll_event {
                         events: ep_ev as u32,
@@ -848,12 +768,12 @@ pub fn write_nonblocking(fd: c_int, buf: &[u8]) -> ChopinResult<usize> {
 
 // ---- File Operations for Zero-Copy Serving ----
 
-/// Open a file in read-only mode, returning its file descriptor.
+/// Open a file in read-only mode (close-on-exec), returning its file descriptor.
 pub fn open_file_readonly(path: &str) -> io::Result<c_int> {
     let c_path =
         std::ffi::CString::new(path).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     unsafe {
-        let fd = libc::open(c_path.as_ptr(), libc::O_RDONLY);
+        let fd = libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
         if fd < 0 {
             Err(io::Error::last_os_error())
         } else {
@@ -878,6 +798,11 @@ pub fn file_size(fd: c_int) -> io::Result<u64> {
 /// entirely within the kernel. Returns the number of bytes transferred, or 0 for
 /// `EAGAIN`/`EWOULDBLOCK` (socket buffer full — wait for EPOLLOUT).
 ///
+/// Returns `UnexpectedEof` when the file ends before `count` bytes were sent
+/// (e.g. truncated after its length was taken): the response can never be
+/// completed, and reporting it as "would block" would park the connection
+/// waiting for a writable event that never comes.
+///
 /// # Safety
 /// Both `socket_fd` and `file_fd` must be valid open file descriptors.
 #[cfg(target_os = "linux")]
@@ -897,6 +822,8 @@ pub fn sendfile_nonblocking(
             } else {
                 Err(err.into())
             }
+        } else if res == 0 && count > 0 {
+            Err(io::Error::from(io::ErrorKind::UnexpectedEof).into())
         } else {
             *offset = off as u64;
             Ok(res as usize)
@@ -907,6 +834,7 @@ pub fn sendfile_nonblocking(
 /// Zero-copy sendfile for macOS. macOS `sendfile` has a different signature:
 /// `sendfile(fd, s, offset, &mut len, hdtr, flags)` where `fd` is the file
 /// and `s` is the socket. `len` is in/out: pass desired count, get actual sent.
+/// Same return contract as the Linux version (including `UnexpectedEof`).
 #[cfg(target_os = "macos")]
 pub fn sendfile_nonblocking(
     socket_fd: c_int,
@@ -936,6 +864,9 @@ pub fn sendfile_nonblocking(
                 *offset += sent as u64;
                 if sent > 0 { Ok(sent) } else { Err(err.into()) }
             }
+        } else if sent == 0 && count > 0 {
+            // Success with nothing sent: the file is shorter than promised.
+            Err(io::Error::from(io::ErrorKind::UnexpectedEof).into())
         } else {
             *offset += sent as u64;
             Ok(sent)
@@ -984,7 +915,7 @@ pub mod uring {
     use std::ptr;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    // ---- io_uring syscall numbers (x86_64) ----
+    // ---- io_uring syscall numbers (the same on every architecture) ----
     const SYS_IO_URING_SETUP: c_long = 425;
     const SYS_IO_URING_ENTER: c_long = 426;
     const SYS_IO_URING_REGISTER: c_long = 427;
@@ -997,20 +928,24 @@ pub mod uring {
     // ---- io_uring enter flags ----
     const IORING_ENTER_GETEVENTS: c_uint = 1;
     const IORING_ENTER_SQ_WAKEUP: c_uint = 1 << 1;
+    const IORING_ENTER_SQ_WAIT: c_uint = 1 << 2;
 
     // ---- io_uring op codes ----
     pub const IORING_OP_NOP: u8 = 0;
     pub const IORING_OP_READV: u8 = 1;
     pub const IORING_OP_WRITEV: u8 = 2;
+    pub const IORING_OP_POLL_ADD: u8 = 6;
     pub const IORING_OP_READ_FIXED: u8 = 4;
     pub const IORING_OP_WRITE_FIXED: u8 = 5;
     pub const IORING_OP_READ: u8 = 22;
     pub const IORING_OP_WRITE: u8 = 23;
     pub const IORING_OP_ACCEPT: u8 = 13;
+    pub const IORING_OP_ASYNC_CANCEL: u8 = 14;
     pub const IORING_OP_CLOSE: u8 = 19;
     pub const IORING_OP_SEND: u8 = 26;
     pub const IORING_OP_SPLICE: u8 = 30;
     pub const IORING_OP_SEND_ZC: u8 = 57;
+    pub const IORING_OP_TIMEOUT: u8 = 11;
 
     // ---- io_uring SQE flags ----
     pub const IOSQE_FIXED_FILE: u8 = 1;
@@ -1018,6 +953,9 @@ pub mod uring {
 
     // ---- io_uring accept flags ----
     pub const IORING_ACCEPT_MULTISHOT: u16 = 1;
+
+    // ---- io_uring poll flags (in `len` of a POLL_ADD SQE) ----
+    pub const IORING_POLL_ADD_MULTI: u32 = 1;
 
     // ---- io_uring CQE flags ----
     pub const IORING_CQE_F_MORE: u32 = 1 << 1;
@@ -1042,20 +980,30 @@ pub mod uring {
     pub const OP_TYPE_CLOSE: u8 = 4;
     pub const OP_TYPE_SENDFILE: u8 = 5;
     pub const OP_TYPE_SPLICE: u8 = 6;
+    pub const OP_TYPE_TIMEOUT: u8 = 7;
+    pub const OP_TYPE_POLL: u8 = 8;
+    pub const OP_TYPE_CANCEL: u8 = 9;
 
     /// Sentinel connection index for accept operations
     pub const ACCEPT_CONN_IDX: u64 = 0x00FF_FFFF;
 
+    /// Pack a completion tag: `generation << 32 | (conn_idx & 0xFF_FFFF) << 8 | op`.
+    ///
+    /// The slot generation lets the event loop drop completions that belong
+    /// to a connection which has been closed (and its slot possibly reused)
+    /// while the operation was in flight.
     #[inline(always)]
-    pub fn encode_user_data(conn_idx: usize, op_type: u8) -> u64 {
-        ((conn_idx as u64) << 8) | op_type as u64
+    pub fn encode_user_data(conn_idx: usize, generation: u32, op_type: u8) -> u64 {
+        ((generation as u64) << 32) | (((conn_idx as u64) & 0x00FF_FFFF) << 8) | op_type as u64
     }
 
+    /// Inverse of [`encode_user_data`]: `(conn_idx, generation, op_type)`.
     #[inline(always)]
-    pub fn decode_user_data(user_data: u64) -> (usize, u8) {
-        let conn_idx = (user_data >> 8) as usize;
+    pub fn decode_user_data(user_data: u64) -> (usize, u32, u8) {
+        let conn_idx = ((user_data >> 8) & 0x00FF_FFFF) as usize;
+        let generation = (user_data >> 32) as u32;
         let op_type = (user_data & 0xFF) as u8;
-        (conn_idx, op_type)
+        (conn_idx, generation, op_type)
     }
 
     // ---- Kernel ABI structures ----
@@ -1139,6 +1087,14 @@ pub mod uring {
         sq_mask: u32,
         sq_flags: *const AtomicU32,
         sq_array: *mut u32,
+        /// Tail of the SQEs handed out by [`get_sqe`](Self::get_sqe).  It is
+        /// published to the kernel (`sq_tail`) only when submitting, so the
+        /// kernel — an SQPOLL thread in particular — never sees an SQE before
+        /// the caller has filled it in.
+        sqe_tail: u32,
+        /// The ring was set up with `IORING_SETUP_SQPOLL`: a kernel thread
+        /// consumes submissions, `io_uring_enter` is only needed to wake it.
+        sqpoll: bool,
 
         // SQE array (separate mmap)
         sqes_ptr: *mut io_uring_sqe,
@@ -1276,6 +1232,8 @@ pub mod uring {
                 sq_mask: sq_mask_val,
                 sq_flags,
                 sq_array,
+                sqe_tail: unsafe { (*sq_tail).load(Ordering::Relaxed) },
+                sqpoll: (flags & IORING_SETUP_SQPOLL) != 0,
                 sqes_ptr,
                 sqes_size,
                 sq_entries,
@@ -1289,18 +1247,25 @@ pub mod uring {
             })
         }
 
-        /// Get the next available SQE slot. Returns None if the SQ ring is full.
+        /// Free SQE slots: entries neither handed out nor consumed yet.
+        #[inline(always)]
+        fn sq_space(&self) -> u32 {
+            let head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
+            self.sq_entries - self.sqe_tail.wrapping_sub(head)
+        }
+
+        /// Get the next available SQE slot (zeroed).  When the SQ ring is
+        /// full, what is queued is submitted first to make room; `None` only
+        /// if that fails.
         #[inline(always)]
         pub fn get_sqe(&mut self) -> Option<&mut io_uring_sqe> {
-            let head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
-            let tail = unsafe { (*self.sq_tail).load(Ordering::Relaxed) };
-            let next = tail.wrapping_add(1);
-
-            if next.wrapping_sub(head) > self.sq_entries {
-                return None; // SQ ring full
+            if self.sq_space() == 0 {
+                self.make_room();
+                if self.sq_space() == 0 {
+                    return None;
+                }
             }
-
-            let idx = tail & self.sq_mask;
+            let idx = self.sqe_tail & self.sq_mask;
             // Write the SQE index into the SQ array
             unsafe {
                 *self.sq_array.add(idx as usize) = idx;
@@ -1310,98 +1275,108 @@ pub mod uring {
             unsafe {
                 ptr::write_bytes(sqe as *mut io_uring_sqe, 0, 1);
             }
-            // Advance SQ tail
-            unsafe {
-                (*self.sq_tail).store(next, Ordering::Release);
-            }
+            self.sqe_tail = self.sqe_tail.wrapping_add(1);
             Some(sqe)
         }
 
-        /// Submit all pending SQEs to the kernel. Returns number of SQEs submitted.
-        /// For SQPOLL mode, this may not need to enter the kernel if the polling thread
-        /// is still active.
-        #[inline]
-        pub fn submit(&self) -> io::Result<usize> {
-            // With SQPOLL, check if kernel thread needs wakeup
-            let flags = unsafe { (*self.sq_flags).load(Ordering::Acquire) };
-            let enter_flags = if (flags & IORING_SQ_NEED_WAKEUP) != 0 {
+        #[cold]
+        fn make_room(&self) {
+            if self.sqpoll {
+                self.publish_sqes();
+                let _ = self.enter(0, 0, IORING_ENTER_SQ_WAIT | self.sq_wakeup_flag());
+            } else {
+                let _ = self.submit();
+            }
+        }
+
+        /// Make every SQE handed out so far visible to the kernel.
+        #[inline(always)]
+        fn publish_sqes(&self) {
+            unsafe {
+                (*self.sq_tail).store(self.sqe_tail, Ordering::Release);
+            }
+        }
+
+        /// SQEs published or handed out but not consumed by the kernel yet.
+        #[inline(always)]
+        fn unsubmitted(&self) -> u32 {
+            let head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
+            self.sqe_tail.wrapping_sub(head)
+        }
+
+        /// `IORING_ENTER_SQ_WAKEUP` when the SQPOLL thread has gone to sleep.
+        #[inline(always)]
+        fn sq_wakeup_flag(&self) -> c_uint {
+            if !self.sqpoll {
+                return 0;
+            }
+            // Order the tail store before reading the flags (as liburing).
+            std::sync::atomic::fence(Ordering::SeqCst);
+            let flags = unsafe { (*self.sq_flags).load(Ordering::Relaxed) };
+            if (flags & IORING_SQ_NEED_WAKEUP) != 0 {
                 IORING_ENTER_SQ_WAKEUP
             } else {
                 0
-            };
-
-            // If SQPOLL is active and kernel thread is running, no syscall needed
-            if enter_flags == 0 {
-                // Check if there's anything to submit
-                let head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
-                let tail = unsafe { (*self.sq_tail).load(Ordering::Relaxed) };
-                return Ok(tail.wrapping_sub(head) as usize);
             }
-
-            let to_submit = {
-                let head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
-                let tail = unsafe { (*self.sq_tail).load(Ordering::Relaxed) };
-                tail.wrapping_sub(head)
-            };
-
-            let ret = unsafe {
-                libc::syscall(
-                    SYS_IO_URING_ENTER,
-                    self.ring_fd,
-                    to_submit,
-                    0u32, // min_complete
-                    enter_flags,
-                    ptr::null::<c_void>(),
-                    0usize, // sigset size
-                ) as c_int
-            };
-            if ret < 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EINTR) {
-                    return Ok(0);
-                }
-                return Err(err);
-            }
-            Ok(ret as usize)
         }
 
-        /// Submit all pending SQEs and wait for at least `min_complete` CQEs.
-        /// This is the primary blocking call in the event loop.
+        /// `io_uring_enter`.  `EINTR`, and `EAGAIN` / `EBUSY` (out of
+        /// resources, or completions must be reaped first), are reported as
+        /// nothing done: the caller reaps completions and tries again.
         #[inline]
-        pub fn submit_and_wait(&self, min_complete: u32) -> io::Result<usize> {
-            let to_submit = {
-                let head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
-                let tail = unsafe { (*self.sq_tail).load(Ordering::Relaxed) };
-                tail.wrapping_sub(head)
-            };
-
-            let mut enter_flags = IORING_ENTER_GETEVENTS;
-
-            // Check SQPOLL wakeup
-            let sq_flags = unsafe { (*self.sq_flags).load(Ordering::Acquire) };
-            if (sq_flags & IORING_SQ_NEED_WAKEUP) != 0 {
-                enter_flags |= IORING_ENTER_SQ_WAKEUP;
-            }
-
+        fn enter(&self, to_submit: u32, min_complete: u32, flags: c_uint) -> io::Result<usize> {
             let ret = unsafe {
                 libc::syscall(
                     SYS_IO_URING_ENTER,
                     self.ring_fd,
                     to_submit,
                     min_complete,
-                    enter_flags,
+                    flags,
                     ptr::null::<c_void>(),
-                    0usize,
+                    0usize, // sigset size
                 ) as c_int
             };
             if ret < 0 {
                 let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EINTR) {
-                    return Ok(0);
-                }
-                return Err(err);
+                return match err.raw_os_error() {
+                    Some(libc::EINTR | libc::EAGAIN | libc::EBUSY) => Ok(0),
+                    _ => Err(err),
+                };
             }
             Ok(ret as usize)
+        }
+
+        /// Submit all pending SQEs to the kernel. Returns number of SQEs submitted.
+        /// In SQPOLL mode no syscall is needed unless the polling thread has
+        /// to be woken up.
+        #[inline]
+        pub fn submit(&self) -> io::Result<usize> {
+            self.publish_sqes();
+            let to_submit = self.unsubmitted();
+            if self.sqpoll {
+                let wakeup = self.sq_wakeup_flag();
+                if wakeup != 0 {
+                    self.enter(0, 0, wakeup)?;
+                }
+                return Ok(to_submit as usize);
+            }
+            if to_submit == 0 {
+                return Ok(0);
+            }
+            self.enter(to_submit, 0, 0)
+        }
+
+        /// Submit all pending SQEs and wait for at least `min_complete` CQEs.
+        /// This is the primary blocking call in the event loop.
+        #[inline]
+        pub fn submit_and_wait(&self, min_complete: u32) -> io::Result<usize> {
+            self.publish_sqes();
+            let to_submit = if self.sqpoll { 0 } else { self.unsubmitted() };
+            self.enter(
+                to_submit,
+                min_complete,
+                IORING_ENTER_GETEVENTS | self.sq_wakeup_flag(),
+            )
         }
 
         /// Non-blocking peek at the next CQE. Returns None if no completions available.
@@ -1485,6 +1460,77 @@ pub mod uring {
         sqe.fd = listen_fd;
         sqe.user_data = user_data;
         sqe.ioprio = IORING_ACCEPT_MULTISHOT;
+        // accept4() flags: accepted sockets are non-blocking and close-on-exec.
+        sqe.op_flags = (libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) as u32;
+    }
+
+    /// `struct __kernel_timespec` (64-bit fields on every architecture).
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct KernelTimespec {
+        pub tv_sec: i64,
+        pub tv_nsec: i64,
+    }
+
+    /// Prepare a relative timeout SQE: it completes (with `-ETIME`) once
+    /// `*ts` has elapsed.  The kernel reads `*ts` when it consumes the SQE,
+    /// which may be after this call returns (SQPOLL), so it must stay valid
+    /// and unchanged until the timeout completes.
+    #[inline(always)]
+    pub fn prep_timeout(sqe: &mut io_uring_sqe, ts: *const KernelTimespec, user_data: u64) {
+        sqe.opcode = IORING_OP_TIMEOUT;
+        sqe.fd = -1;
+        sqe.addr_or_splice = ts as u64;
+        sqe.len = 1;
+        sqe.off_or_addr2 = 0; // completion count: 0 = pure timeout
+        sqe.op_flags = 0; // relative
+        sqe.user_data = user_data;
+    }
+
+    /// Prepare a multishot poll SQE: a completion (flagged
+    /// `IORING_CQE_F_MORE` while the poll stays armed) each time `fd` is
+    /// woken up with one of `events` — edge-like, unlike a one-shot poll,
+    /// which completes at once while any of the events (or `POLLRDHUP`,
+    /// which io_uring always adds) is pending.
+    #[inline(always)]
+    pub fn prep_poll_multishot(sqe: &mut io_uring_sqe, fd: i32, events: u32, user_data: u64) {
+        sqe.opcode = IORING_OP_POLL_ADD;
+        sqe.fd = fd;
+        // `poll32_events`; the kernel swaps its 16-bit halves on big endian.
+        sqe.op_flags = if cfg!(target_endian = "big") {
+            events.rotate_left(16)
+        } else {
+            events
+        };
+        sqe.len = IORING_POLL_ADD_MULTI;
+        sqe.user_data = user_data;
+    }
+
+    /// Prepare a cancellation of the request whose user data is `target`.
+    /// The cancelled request completes (with `-ECANCELED`, unless it was
+    /// already completing); the cancel itself completes separately.
+    #[inline(always)]
+    pub fn prep_cancel(sqe: &mut io_uring_sqe, target: u64, user_data: u64) {
+        sqe.opcode = IORING_OP_ASYNC_CANCEL;
+        sqe.fd = -1;
+        sqe.addr_or_splice = target;
+        sqe.user_data = user_data;
+    }
+
+    /// `true` when `fd` is writable right now (`poll(2)`, no waiting).
+    pub fn is_writable(fd: i32) -> bool {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut pfd, 1, 0) == 1 && (pfd.revents & libc::POLLOUT) != 0 }
+    }
+
+    /// `true` when the socket `fd` has received bytes that have not been read.
+    pub fn has_unread_input(fd: i32) -> bool {
+        let mut n: c_int = 0;
+        unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) == 0 && n > 0 }
     }
 
     /// Prepare a read SQE. Reads into the buffer at `buf_ptr` up to `len` bytes.

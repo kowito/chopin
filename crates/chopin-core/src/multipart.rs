@@ -66,6 +66,43 @@ impl<'a> Multipart<'a> {
     }
 }
 
+/// Look up parameter `key` in a header value such as
+/// `form-data; name="a"; filename="b.txt"` or
+/// `multipart/form-data; boundary="xyz"; charset=utf-8`.
+///
+/// Parameters follow the leading token and are `;`-separated; names match
+/// case-insensitively; values are a token or a quoted string (returned without
+/// the quotes; backslash escapes are left as-is).  Returns `None` if absent or
+/// malformed.
+pub fn header_param<'a>(value: &'a str, key: &str) -> Option<&'a str> {
+    let mut rest = &value[value.find(';')? + 1..];
+    loop {
+        rest = rest.trim_start();
+        let eq = rest.find('=')?;
+        let name = rest[..eq].trim();
+        let after = rest[eq + 1..].trim_start();
+        let (val, used) = if let Some(quoted) = after.strip_prefix('"') {
+            let bytes = quoted.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
+            if i >= bytes.len() {
+                return None; // unterminated quoted string
+            }
+            (&quoted[..i], i + 2)
+        } else {
+            let end = after.find(';').unwrap_or(after.len());
+            (after[..end].trim_end(), end)
+        };
+        if name.eq_ignore_ascii_case(key) {
+            return Some(val);
+        }
+        let remaining = &after[used.min(after.len())..];
+        rest = &remaining[remaining.find(';')? + 1..];
+    }
+}
+
 impl<'a> Iterator for Multipart<'a> {
     type Item = Result<Part<'a>, ParseError>;
 
@@ -105,8 +142,11 @@ impl<'a> Iterator for Multipart<'a> {
             None => return Some(Err(ParseError::Incomplete)),
         };
 
-        // Body usually ends with \r\n before the boundary
-        let actual_body_end = if body_end >= 2
+        // Body usually ends with \r\n before the boundary.  Only strip it if
+        // it lies inside this part's body: for an empty part the two bytes
+        // before the boundary are the header terminator, and stripping them
+        // would make the slice end before it starts.
+        let actual_body_end = if body_end >= body_start + 2
             && self.body[body_end - 2] == b'\r'
             && self.body[body_end - 1] == b'\n'
         {
@@ -132,21 +172,11 @@ impl<'a> Iterator for Multipart<'a> {
                 .get(..20)
                 .is_some_and(|h| h.eq_ignore_ascii_case(b"content-disposition:"))
             {
+                // `form-data; name="field"; filename="a.txt"` — matched as
+                // whole parameters, so `name` is never read out of `filename`.
                 let rest = &line[20..];
-                // parse name="foo" (case-insensitive key match without allocation)
-                if let Some(idx) = rest.to_ascii_lowercase().find("name=\"") {
-                    let after = &rest[idx + 6..];
-                    if let Some(end) = after.find('"') {
-                        name = Some(&after[..end]);
-                    }
-                }
-                // parse filename="foo.txt"
-                if let Some(idx) = rest.to_ascii_lowercase().find("filename=\"") {
-                    let after = &rest[idx + 10..];
-                    if let Some(end) = after.find('"') {
-                        filename = Some(&after[..end]);
-                    }
-                }
+                name = header_param(rest, "name");
+                filename = header_param(rest, "filename");
             } else if line
                 .as_bytes()
                 .get(..13)
@@ -168,6 +198,49 @@ impl<'a> Iterator for Multipart<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_name_not_taken_from_filename() {
+        let body = b"--b\r\nContent-Disposition: form-data; filename=\"evil.sh\"; name=\"avatar\"\r\n\r\nx\r\n--b--";
+        let part = Multipart::new(body, "b").next().unwrap().unwrap();
+        assert_eq!(part.name, Some("avatar"));
+        assert_eq!(part.filename, Some("evil.sh"));
+
+        let body =
+            b"--b\r\nContent-Disposition: form-data; filename=\"only.txt\"\r\n\r\nx\r\n--b--";
+        let part = Multipart::new(body, "b").next().unwrap().unwrap();
+        assert_eq!(part.name, None);
+    }
+
+    #[test]
+    fn test_header_param() {
+        let v = "multipart/form-data; boundary=\"a b;c\"; charset=utf-8";
+        assert_eq!(header_param(v, "boundary"), Some("a b;c"));
+        assert_eq!(header_param(v, "CHARSET"), Some("utf-8"));
+        assert_eq!(
+            header_param("multipart/form-data;BOUNDARY=xyz", "boundary"),
+            Some("xyz")
+        );
+        assert_eq!(
+            header_param("form-data; name=\"a\\\"b\"", "name"),
+            Some("a\\\"b")
+        );
+        assert_eq!(header_param("form-data; name=\"unterminated", "name"), None);
+        assert_eq!(header_param("form-data", "name"), None);
+    }
+
+    #[test]
+    fn test_empty_part_body_does_not_panic() {
+        // Boundary immediately after the part headers: previously sliced
+        // body[start..start-2] and panicked.
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n--b--";
+        let parts: Vec<_> = Multipart::new(body, "b").collect();
+        assert!(
+            parts
+                .iter()
+                .all(|p| p.as_ref().map_or(true, |p| p.body.is_empty()))
+        );
+    }
 
     fn boundary() -> &'static str {
         "testboundary"

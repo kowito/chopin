@@ -1,20 +1,26 @@
 //! TLS 1.2/1.3 termination via rustls (requires feature `tls`).
 //!
 //! The raw socket fd is kept for epoll/kqueue readiness; all plaintext I/O
-//! goes through [`rustls::ServerConnection`].  Configure the server certificate
-//! and key with [`TlsConfig`] and pass it to [`Server::bind_tls`](crate::server::Server).
+//! goes through [`rustls::ServerConnection`].  Enable TLS on a server with
+//! [`Server::with_tls`](crate::server::Server::with_tls) (PEM certificate
+//! chain and private key; loaded into a [`TlsServerConfig`]), or use
+//! [`Chopin::serve_tls`](crate::server::Chopin::serve_tls).
 //!
 //! ```rust,no_run
-//! # #[cfg(feature = "tls")]
-//! # {
-//! use chopin_core::tls::TlsConfig;
-//! use chopin_core::{Router, Server};
+//! use chopin_core::{Context, Response, Router, Server};
 //!
-//! let tls = TlsConfig::from_pem_files("cert.pem", "key.pem").unwrap();
 //! let mut router = Router::new();
-//! Server::bind_tls("0.0.0.0:443", tls).serve(router).unwrap();
-//! # }
+//! router.get("/", |_ctx: Context| Response::text("hello over TLS"));
+//! Server::bind("0.0.0.0:443")
+//!     .with_tls("cert.pem", "key.pem")
+//!     .unwrap()
+//!     .serve(router)
+//!     .unwrap();
 //! ```
+//!
+//! Output is only reported as sent once rustls has written all of its
+//! ciphertext to the socket ([`tls_flush`]), so a large response to a slow
+//! client waits for writability instead of stalling inside rustls.
 // src/tls.rs — TLS server support for chopin-core (feature = "tls")
 
 use rustls::pki_types::CertificateDer;
@@ -64,7 +70,14 @@ impl TlsServerConfig {
             .map_err(|e| format!("Cannot parse key '{}': {}", key_path, e))?
             .ok_or_else(|| format!("No private key found in '{}'", key_path))?;
 
-        let config = ServerConfig::builder()
+        // Use an explicit provider rather than `ServerConfig::builder()`: the
+        // process-default lookup panics when zero or several rustls providers
+        // are compiled in (feature unification with other crates can enable
+        // aws-lc-rs alongside ring).
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS config error: {}", e))?
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .map_err(|e| format!("TLS config error: {}", e))?;
@@ -127,86 +140,147 @@ impl Write for FdWriter {
 /// Pull ciphertext from the socket fd into rustls, decrypt, and read plaintext
 /// into `buf`.
 ///
-/// Returns the number of plaintext bytes written into `buf`.
-/// Returns `Ok(0)` on clean EOF. Returns `WouldBlock` if no data available.
+/// Keeps reading ciphertext until `buf` is full or the socket would block, so
+/// a short (`< buf.len()`) result means the socket is drained — the event loop
+/// relies on that under edge-triggered readiness.  Handshake responses
+/// produced while processing input are flushed immediately.
+///
+/// Returns the number of plaintext bytes written into `buf`, `Ok(0)` on EOF
+/// (TLS close_notify or TCP close), or `WouldBlock` if no plaintext is
+/// available yet (e.g. mid-handshake).
 pub fn tls_read(fd: i32, session: &mut TlsSession, buf: &mut [u8]) -> io::Result<usize> {
-    // Pull ciphertext bytes from the kernel socket buffer into rustls.
-    match session.conn.read_tls(&mut FdReader(fd)) {
-        Ok(0) => return Ok(0), // Clean EOF
-        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-            // No new ciphertext — fall through to drain already-buffered plaintext.
+    let mut filled = 0;
+    let mut socket_eof = false;
+    loop {
+        // Hand out plaintext that is already decrypted.
+        while filled < buf.len() {
+            match session.conn.reader().read(&mut buf[filled..]) {
+                Ok(0) => return Ok(filled), // close_notify: clean TLS EOF
+                Ok(n) => filled += n,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                // TCP closed without close_notify: treat as EOF.
+                Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(filled),
+                Err(e) => return Err(e),
+            }
         }
-        Err(e) => return Err(e),
-        Ok(_) => {}
-    }
+        if filled == buf.len() || socket_eof {
+            return Ok(filled);
+        }
 
-    // Decrypt and validate the newly received TLS records.
-    if let Err(e) = session.conn.process_new_packets() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
-    }
+        // Need more ciphertext.
+        match session.conn.read_tls(&mut FdReader(fd)) {
+            Ok(0) => socket_eof = true,
+            Ok(_) => {}
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return if filled > 0 {
+                    Ok(filled)
+                } else {
+                    Err(io::ErrorKind::WouldBlock.into())
+                };
+            }
+            Err(e) => return Err(e),
+        }
 
-    // Read available plaintext into caller's buffer.
-    match session.conn.reader().read(buf) {
-        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
-        other => other,
+        // Decrypt and validate the newly received TLS records.
+        if let Err(e) = session.conn.process_new_packets() {
+            // Try to tell the peer why (alert), then fail the connection.
+            let _ = tls_flush_pending(fd, session);
+            return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+        }
+        // Send handshake messages (ServerHello, ...) without waiting for the
+        // next event: the client will not send anything until it gets them.
+        if session.conn.wants_write() {
+            tls_flush_pending(fd, session)?;
+        }
     }
+}
+
+/// Write the ciphertext rustls has buffered to the socket until it is all
+/// written (`Ok(true)`) or the socket would block (`Ok(false)` — ciphertext
+/// is still pending, and the caller must wait for writability before
+/// reporting its output as sent).
+pub fn tls_flush(fd: i32, session: &mut TlsSession) -> io::Result<bool> {
+    while session.conn.wants_write() {
+        match session.conn.write_tls(&mut FdWriter(fd)) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(_) => {}
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+/// Hand `data` to rustls, flushing ciphertext to the socket whenever rustls'
+/// send buffer is full (it refuses plaintext beyond its buffer limit).
+/// Returns how much of `data` was accepted and whether the socket would
+/// block — then less than all of `data` may have been accepted, and some
+/// ciphertext may still be pending.
+fn feed_plaintext(fd: i32, session: &mut TlsSession, data: &[u8]) -> io::Result<(usize, bool)> {
+    let mut done = 0;
+    while done < data.len() {
+        let n = session.conn.writer().write(&data[done..])?;
+        if n > 0 {
+            done += n;
+            continue;
+        }
+        // Buffer full: make room.  No progress at all means the socket is
+        // full (or rustls cannot take data now); report it as blocked.
+        let pending_before = session.conn.wants_write();
+        if !tls_flush(fd, session)? || !pending_before {
+            return Ok((done, true));
+        }
+    }
+    Ok((done, false))
 }
 
 /// Encrypt `buf` and flush ciphertext to the socket fd.
 ///
-/// Returns the number of plaintext bytes consumed from `buf`.
+/// Returns the number of plaintext bytes consumed from `buf` — `0` only
+/// when the socket would block.  Ciphertext may remain buffered in rustls
+/// when the socket is full: check [`wants_write`] (and wait for writability)
+/// before treating the output as sent.
 pub fn tls_write(fd: i32, session: &mut TlsSession, buf: &[u8]) -> io::Result<usize> {
-    let n = session.conn.writer().write(buf)?;
-    tls_flush_pending(fd, session)?;
-    Ok(n)
+    tls_writev(fd, session, &[buf])
 }
 
 /// Write multiple non-contiguous plaintext slices through TLS in a single
-/// logical operation (replaces `writev` for TLS connections).
+/// logical operation (replaces `writev` for TLS connections).  Same contract
+/// as [`tls_write`]; the slices are consumed in order.
 pub fn tls_writev(fd: i32, session: &mut TlsSession, slices: &[&[u8]]) -> io::Result<usize> {
     let mut total = 0usize;
     for slice in slices {
-        if slice.is_empty() {
-            continue;
+        let (n, blocked) = feed_plaintext(fd, session, slice)?;
+        total += n;
+        if blocked {
+            return Ok(total);
         }
-        // Write each slice into rustls plaintext writer.
-        let mut written = 0;
-        while written < slice.len() {
-            match session.conn.writer().write(&slice[written..]) {
-                Ok(0) => break,
-                Ok(n) => written += n,
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e),
-            }
-        }
-        total += written;
     }
-    // Flush all buffered ciphertext to the socket.
-    tls_flush_pending(fd, session)?;
+    // Push out what can be sent now; the rest stays pending in rustls.
+    tls_flush(fd, session)?;
     Ok(total)
 }
 
 /// Flush any pending TLS output (server hello, application data) to the socket.
 ///
 /// Safe to call after every handshake step and write; it is a no-op if there
-/// is nothing to send.
+/// is nothing to send.  Stops when the socket would block (see [`tls_flush`]
+/// to learn whether everything was written).
 pub fn tls_flush_pending(fd: i32, session: &mut TlsSession) -> io::Result<()> {
-    while session.conn.wants_write() {
-        match session.conn.write_tls(&mut FdWriter(fd)) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
+    tls_flush(fd, session).map(|_| ())
 }
 
-/// Read bytes from a file fd in 64 KiB chunks and encrypt/send them through
-/// a TLS session.  Used as a fallback for `Body::File` when TLS is active
-/// (kernel `sendfile()` cannot encrypt data).
+/// Read a file range and encrypt/send it through a TLS session — the
+/// fallback for `Body::File` when TLS is active (kernel `sendfile()` cannot
+/// encrypt).  Reads at most one TLS record's worth at a time and only as
+/// much as rustls accepts, so a body of any size streams through rustls'
+/// bounded buffer.
 ///
-/// Returns the number of plaintext bytes sent.
+/// Returns the number of plaintext bytes sent (`0` only when the socket
+/// would block), advancing `offset`.  Fails with `UnexpectedEof` when the
+/// file ends before `remaining` bytes.
 pub fn tls_sendfile(
     socket_fd: i32,
     session: &mut TlsSession,
@@ -214,13 +288,12 @@ pub fn tls_sendfile(
     offset: &mut u64,
     remaining: u64,
 ) -> io::Result<u64> {
-    const CHUNK: usize = 65536;
-    let mut chunk_buf = vec![0u8; CHUNK];
+    const CHUNK: usize = 16 * 1024; // one TLS record
+    let mut chunk_buf = [0u8; CHUNK];
     let mut sent: u64 = 0;
 
     while sent < remaining {
         let to_read = ((remaining - sent) as usize).min(CHUNK);
-        // pread64 — non-blocking read at offset
         let n = unsafe {
             libc::pread(
                 file_fd,
@@ -229,21 +302,26 @@ pub fn tls_sendfile(
                 *offset as libc::off_t,
             )
         };
-        if n <= 0 {
-            break; // EOF or error — stop sending
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
         }
-        let plaintext = &chunk_buf[..n as usize];
-
-        // Write through TLS
-        match session.conn.writer().write_all(plaintext) {
-            Ok(()) => {}
-            Err(e) => return Err(e),
+        if n == 0 {
+            // The file is shorter than the response promised.
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        tls_flush_pending(socket_fd, session)?;
-
-        *offset += n as u64;
-        sent += n as u64;
+        // Whatever rustls does not accept now is read again next time.
+        let (accepted, blocked) = feed_plaintext(socket_fd, session, &chunk_buf[..n as usize])?;
+        *offset += accepted as u64;
+        sent += accepted as u64;
+        if blocked {
+            return Ok(sent);
+        }
     }
+    tls_flush(socket_fd, session)?;
     Ok(sent)
 }
 

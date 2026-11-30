@@ -66,7 +66,7 @@ pub mod types;
 
 pub use connection::{
     CancelToken, CopyReader, CopyWriter, Cursor, Notification, PgConfig, PgConnection,
-    SecretString, Transaction,
+    SecretString, Transaction, quote_ident,
 };
 pub use error::{ErrorClass, PgError, PgResult};
 pub use pool::{ConnectionGuard, PgPool, PgPoolConfig, PoolStats};
@@ -94,7 +94,7 @@ thread_local! {
 /// Initialise the calling thread's connection pool from a Postgres URL.
 ///
 /// Call this once per worker thread, typically inside
-/// [`Chopin::with_worker_init`](chopin_core::Chopin::with_worker_init):
+/// `chopin_core::Chopin::with_worker_init`:
 ///
 /// ```rust,ignore
 /// Chopin::new()
