@@ -32,7 +32,7 @@ env:
 jobs:
   test:
     name: Test & Check
-    runs-on: macos-14
+    runs-on: macos-latest
     if: |
       github.event_name == 'pull_request' || 
       startsWith(github.ref, 'refs/tags/v') ||
@@ -133,7 +133,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-14]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     if: |
       github.event_name == 'pull_request' ||
@@ -200,7 +200,7 @@ jobs:
 
   release:
     name: Release & Publish
-    runs-on: macos-14
+    runs-on: macos-latest
     needs: [test, test-iouring, test-pg, features, latest-deps]
     if: |
       (github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, 'chore: bump version')) ||
@@ -321,7 +321,7 @@ jobs:
   # Fallback for manual tag pushes
   publish-tag:
     name: Publish Manual Tag
-    runs-on: macos-14
+    runs-on: macos-latest
     needs: test
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
