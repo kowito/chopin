@@ -315,8 +315,8 @@ mod tests {
         let bad = M("001", true);
         assert!(MigrationManager::up(&mut mock, &[&bad]).is_err());
         let s = statements(&mock);
-        assert!(s.contains(&"ROLLBACK".to_string()));
-        assert!(!s.contains(&LEDGER_INSERT.to_string()));
+        assert!(s.iter().any(|q| q == "ROLLBACK"));
+        assert!(!s.iter().any(|q| q == LEDGER_INSERT));
         assert_eq!(s.last().unwrap(), "SELECT pg_advisory_unlock($1)");
     }
 
@@ -332,8 +332,8 @@ mod tests {
         let n = MigrationManager::down_steps(&mut mock, &[&a, &b, &c], 2).unwrap();
         assert_eq!(n, 2);
         let s = statements(&mock);
-        assert!(s.contains(&"-- down 003".to_string()));
-        assert!(s.contains(&"-- down 002".to_string()));
-        assert!(!s.contains(&"-- down 001".to_string()));
+        assert!(s.iter().any(|q| q == "-- down 003"));
+        assert!(s.iter().any(|q| q == "-- down 002"));
+        assert!(!s.iter().any(|q| q == "-- down 001"));
     }
 }
