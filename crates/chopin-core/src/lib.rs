@@ -126,9 +126,9 @@
 //!
 //! ```toml
 //! [dependencies]
-//! chopin-core = { version = "0.5.30", features = ["tls"] }
+//! chopin-core = { version = "0.6", features = ["tls"] }
 //! # Linux only:
-//! chopin-core = { version = "0.5.30", features = ["io-uring"] }
+//! chopin-core = { version = "0.6", features = ["io-uring"] }
 //! ```
 
 // Use mimalloc as the global allocator for binaries that link chopin-core

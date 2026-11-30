@@ -8,6 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+---
+
+## [0.6.0] — 2026-11-30
+
+Minor release: contains breaking changes (see **Changed**).
+
 ### Fixed
 - **chopin-pg: query results could be returned to the wrong user.** After a timeout or I/O error mid-query, or any COPY error, the connection was left mid-response but not marked broken; the pool handed it to the next user, who received the previous query's rows. Connections now track whether a request is in flight: errors either drain to `ReadyForQuery` or mark the connection broken, and every operation recovers or refuses a desynchronised connection before sending. `CopyWriter`/`CopyReader` now clean up on drop.
 - **chopin-pg: pool returned connections inside a transaction.** A guard dropped mid-transaction (or in a failed transaction) gave the next user that transaction. The pool now rolls back (or discards) such connections, discards connections with unread data, and restores the per-connection I/O timeout.

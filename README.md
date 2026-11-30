@@ -220,7 +220,7 @@ Benchmark numbers change with hardware, kernel, and compiler settings, so this s
 
 **🔧 Optimization Tip**: On Linux, enable the `io-uring` feature for lower latency on supported kernels:
 ```toml
-chopin-core = { version = "0.5.30", features = ["io-uring"] }
+chopin-core = { version = "0.6", features = ["io-uring"] }
 ```
 
 For detailed benchmark methodology, optimization layers, and how to maximize performance, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md).

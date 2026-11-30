@@ -26,9 +26,9 @@ Add the crates to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-chopin-core = "0.5.27"
-chopin-orm  = "0.5.27"   # optional — PostgreSQL ORM
-chopin-auth = "0.5.27"   # optional — JWT auth
+chopin-core = "0.6"
+chopin-orm  = "0.6"   # optional — PostgreSQL ORM
+chopin-auth = "0.6"   # optional — JWT auth
 ```
 
 ### Minimal server
@@ -405,8 +405,8 @@ router.get("/users", list_users);
 **Cargo.toml:**
 ```toml
 [dependencies]
-chopin-orm = "0.5.27"
-chopin-pg  = "0.5.27"
+chopin-orm = "0.6"
+chopin-pg  = "0.6"
 ```
 
 ### Defining a model
@@ -618,7 +618,7 @@ let users = User::find().join_child::<Post>().all(&mut pool)?;
 **Cargo.toml:**
 ```toml
 [dependencies]
-chopin-auth = "0.5.27"
+chopin-auth = "0.6"
 ```
 
 ### Setup — `JwtManager`
@@ -748,8 +748,8 @@ The `chopin-macros` crate provides inline auth guards that wrap a handler body b
 
 ```toml
 [dependencies]
-chopin-macros = "0.5.29"
-chopin-auth   = "0.5.29"
+chopin-macros = "0.6"
+chopin-auth   = "0.6"
 ```
 
 ```rust
@@ -897,7 +897,7 @@ with a clear message.
 
 ```toml
 [dependencies]
-chopin-pg = "0.5.30"
+chopin-pg = "0.6"
 ```
 
 #### Connecting
@@ -1164,7 +1164,7 @@ Enable TLS (rustls 1.2/1.3) with the `tls` feature flag.
 **Cargo.toml:**
 ```toml
 [dependencies]
-chopin-core = { version = "0.5.27", features = ["tls"] }
+chopin-core = { version = "0.6", features = ["tls"] }
 ```
 
 ### Serve over HTTPS
@@ -1200,7 +1200,7 @@ Available Prometheus metrics: `chopin_requests_total`, `chopin_active_connection
 
 ```toml
 # Cargo.toml
-chopin-core = { version = "0.5.27", features = ["logging"] }
+chopin-core = { version = "0.6", features = ["logging"] }
 ```
 
 ```rust
