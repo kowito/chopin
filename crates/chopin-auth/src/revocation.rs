@@ -4,6 +4,7 @@
 //! Entries are automatically treated as un-revoked after their expiry, and
 //! [`TokenBlacklist::cleanup`] removes them from memory to prevent unbounded growth.
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,6 +29,13 @@ fn now_secs() -> u64 {
 /// bl.revoke("jti-abc".into(), Some(9_999_999_999));
 /// assert!(bl.is_revoked("jti-abc"));
 /// ```
+/// How long a revocation entry is kept after the token's own `exp`.
+///
+/// Verifiers accept a token for a short leeway past `exp` (60 s by default,
+/// see [`crate::jwt::DEFAULT_LEEWAY_SECS`]); dropping the entry exactly at
+/// `exp` would make a revoked token valid again for that window.
+pub const REVOCATION_RETENTION_SECS: u64 = 300;
+
 #[derive(Clone, Default)]
 pub struct TokenBlacklist {
     /// Maps jti → optional expiry (Unix seconds). `None` = revoked indefinitely.
@@ -53,7 +61,29 @@ impl TokenBlacklist {
         }
     }
 
-    /// Returns `true` if `jti` is present **and** its expiry has not yet passed.
+    /// Revoke `jti` unless it is already revoked, atomically.
+    ///
+    /// Returns `true` if this call added the entry and `false` if one was
+    /// already there. Use it for single-use tokens such as refresh tokens:
+    /// of two concurrent callers with the same JTI exactly one gets `true`.
+    /// [`crate::JwtManager::consume_refresh`] wraps this.
+    ///
+    /// Fails closed: returns `false` if the internal lock is poisoned.
+    pub fn revoke_once(&self, jti: String, expires_at: Option<u64>) -> bool {
+        let Ok(mut lock) = self.revoked.write() else {
+            return false;
+        };
+        match lock.entry(jti) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(slot) => {
+                slot.insert(expires_at);
+                true
+            }
+        }
+    }
+
+    /// Returns `true` if `jti` is present and its entry is still retained
+    /// (`exp` + [`REVOCATION_RETENTION_SECS`] has not passed).
     ///
     /// Fails closed: returns `true` if the internal lock is poisoned.
     pub fn is_revoked(&self, jti: &str) -> bool {
@@ -62,9 +92,19 @@ impl TokenBlacklist {
         };
         match lock.get(jti) {
             None => false,
-            Some(None) => true,                    // revoked indefinitely
-            Some(Some(exp)) => now_secs() <= *exp, // revoked until exp
+            Some(None) => true, // revoked indefinitely
+            Some(Some(exp)) => now_secs() <= exp.saturating_add(REVOCATION_RETENTION_SECS),
         }
+    }
+
+    /// Returns `true` if `jti` has an entry at all, whatever its expiry.
+    /// Used after a token has already passed `exp` validation.
+    ///
+    /// Fails closed: returns `true` if the internal lock is poisoned.
+    pub fn contains(&self, jti: &str) -> bool {
+        self.revoked
+            .read()
+            .map_or(true, |lock| lock.contains_key(jti))
     }
 
     /// Remove all entries whose expiry timestamp has already passed.
@@ -75,7 +115,7 @@ impl TokenBlacklist {
         if let Ok(mut lock) = self.revoked.write() {
             lock.retain(|_, exp| match exp {
                 None => true,
-                Some(exp) => now <= *exp,
+                Some(exp) => now <= exp.saturating_add(REVOCATION_RETENTION_SECS),
             });
         }
     }
@@ -168,6 +208,17 @@ mod tests {
         let bl = TokenBlacklist::new();
         bl.revoke("jti-1".to_string(), None);
         assert!(!bl.is_revoked("jti-2"));
+    }
+
+    #[test]
+    fn test_revoke_once_only_first_wins() {
+        let bl = TokenBlacklist::new();
+        assert!(bl.revoke_once("r1".into(), Some(FAR_FUTURE)));
+        assert!(!bl.revoke_once("r1".into(), Some(FAR_FUTURE)));
+        assert!(bl.is_revoked("r1"));
+        // An entry added by `revoke` also blocks it.
+        bl.revoke("r2".into(), None);
+        assert!(!bl.revoke_once("r2".into(), None));
     }
 
     #[test]

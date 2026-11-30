@@ -46,19 +46,19 @@ Chopin adheres strictly to a shared-nothing model to ensure linear scaling acros
 - **Zero-Copy File Serving**: `Response::file(path)` via platform `sendfile` (Linux/macOS) with automatic MIME detection (~30 types).
 - **writev Body Flush**: Headers and body written in one `writev` syscall — no memcpy into the write buffer.
 - **Pre-Composed Middleware**: Chains resolved once at `finalize()`; zero `Arc::new` allocations on the hot path.
-- **WebSocket** (RFC 6455): Upgrade handshake validation, `Sec-WebSocket-Accept` derivation, frame-level codec (text, binary, ping/pong, close, continuation opcodes), 16 MiB max frame size.
-- **HTTP/2 Frame Codec** (RFC 9113): Protocol detection, frame encode/decode, SETTINGS exchange, h2c upgrade and prior-knowledge detection.
+- **WebSocket codec** (RFC 6455): upgrade handshake validation, `Sec-WebSocket-Accept` derivation, frame-level codec (text, binary, ping/pong, close, continuation opcodes; masking, control-frame, UTF-8 and close-code checks), 16 MiB max frame size. *Codec only for now:* the server does not yet hand an upgraded connection to a WebSocket session, so a `101` response ends the connection.
+- **HTTP/2 frame codec** (RFC 9113): preface detection, frame encode/decode, SETTINGS handling. *Codec only:* the server speaks HTTP/1.1 (no HPACK, streams or flow control yet).
 - **TLS 1.2/1.3** (`feature = "tls"`): rustls-backed termination in the event-loop worker; PEM cert/key loading with chain support.
-- **Rate Limiting**: Per-IP token-bucket middleware; thread-local state (zero mutexes), configurable capacity/window, `X-Real-IP` / `X-Forwarded-For` / socket peer-address source priority, trusted-proxy depth, bounded bucket map with idle+LRU eviction.
+- **Rate Limiting**: Per-IP token-bucket middleware; one limit per client across all workers (sharded locks), configurable capacity/window, keyed on the socket peer address by default; `X-Forwarded-For` / `X-Real-IP` honoured only after `set_trusted_depth(n)` declares your proxy chain, bounded bucket map with idle+LRU eviction.
 - **OpenAPI 3.0 Generation**: Auto-derives spec from all registered routes including path parameters.
 - **Per-Worker Metrics**: 64-byte aligned atomic counters (`req_count`, `active_conns`, `bytes_sent`) with global registry; built-in `/metrics` and `/health` handlers.
 - **Multipart Parsing**: Zero-copy boundary splitting with SIMD-accelerated search via `memchr`.
 - **I/O Filter Stack**: Composable `Filter` trait (`process_read`/`process_write`) with inline `ArrayVec` stack (no heap for ≤3 filters); built-in `PassthroughFilter` and `LoggingFilter`.
 - **Buffer Pool**: Reusable `BufGuard` allocations to amortize per-request heap cost.
-- **mimalloc**: Global allocator for all binaries linking `chopin-core` — per-thread free-lists, low fragmentation, cache-aware design.
+- **mimalloc** (default feature `mimalloc`): global allocator for binaries linking `chopin-core` — per-thread free-lists, low fragmentation, cache-aware design. Disable default features if your binary sets its own `#[global_allocator]`.
 - **io-uring** (`feature = "io-uring"`): 35–50% latency reduction on Linux (see benchmarks).
-- **Panic Resilience**: `catch_unwind` per handler — a panic never crashes the worker thread.
-- **Production-Ready**: HTTP/1.1 keep-alive, graceful shutdown, O(1) connection pruning.
+- **Panic Resilience** (feature `catch-panic`, default): `catch_unwind` around each handler and stream body turns a panic into a `500`. Requires `panic = "unwind"` (Rust's default); with `panic = "abort"` in your profile any panic aborts the process.
+- **Production-Ready**: HTTP/1.1 keep-alive, graceful shutdown on Ctrl-C and SIGTERM, O(1) connection pruning.
 
 ### chopin-pg — PostgreSQL Driver
 - **SCRAM-SHA-256** authentication; TLS (`feature = "tls"`) via rustls.
@@ -76,7 +76,7 @@ Chopin adheres strictly to a shared-nothing model to ensure linear scaling acros
 - **`#[derive(Model)]`** macro for type-safe, zero-boilerplate model definitions via `chopin-orm-macro`.
 - **`QueryBuilder`** with `Condition`/`Expr` DSL: `AND`/`OR` tree nesting, raw SQL escaping, indexed parameter binding.
 - **`ActiveModel`**: Field-level change tracking (`Set`/`Unchanged`/`NotSet`) for minimal `INSERT`/`UPDATE` queries.
-- **`MigrationManager`**: `up`, `down`, `status` with `__chopin_migrations` ledger table; `Index` helpers.
+- **`MigrationManager`**: `up`, `down`, `down_steps`, `status` with a `__chopin_migrations` ledger; each migration runs in a transaction with its ledger row, under a `pg_advisory_lock` so concurrent app instances don't race; `Index` helpers.
 - **`MockExecutor`**: In-memory FIFO test stub — no PostgreSQL connection needed.
 - **`Executor` trait**: Uniform interface over `PgPool`, `PgConnection`, and `Transaction`.
 
@@ -109,12 +109,12 @@ Chopin adheres strictly to a shared-nothing model to ensure linear scaling acros
 - `chopin new <name>` — project scaffolding with Cargo workspace layout.
 - `chopin dev` — hot-reload development server.
 - `chopin build` — production build.
-- `chopin migrate up/down/status` — database migration management.
+- `chopin migrate up/down/status/generate` — database migrations in `migrations/<UTC timestamp>_<name>/{up,down}.sql` (legacy flat `*.up.sql` files still read); each file runs as one transaction with its ledger entry, under an advisory lock.
 - `chopin bench` — run benchmarks.
 - `chopin db` — database utilities.
 - `chopin generate app/handler/model` — code scaffolding (app modules, handler functions, model structs + migrations from field definitions).
 - `chopin generate scaffold <Name> field:type …` — generate a **complete CRUD resource** in one command: `#[derive(Model)]` struct, `Create`/`Update` DTOs, type-safe services using `chopin_pg::pool()`, REST handlers (index/show/create/update/destroy) wired with `ctx.param_parse`, an `#[derive(IntoResponse)]` error enum, and up/down migrations. No TODOs, no stubs — production-ready from the start.
-- `chopin generate auth` — scaffold a complete authentication module: `User` model, `Role` enum, `register`/`login`/`logout`/`refresh` handlers and services, `AuthError` domain type, and a `CREATE TABLE users` migration — all wired to `StandardClaims<Role>` and `PasswordHasher` out of the box.
+- `chopin generate auth` — scaffold an authentication module: `users` table migration, Argon2 password hashing, `register`/`login`/`logout`/`refresh`/`me` handlers, typed access and refresh tokens (refresh tokens rotate and are revoked on use and on logout, recorded in a `revoked_tokens` table so this holds across restarts and instances), and a JSON `AuthError`. Call `apps::auth::services::init(secret)` at startup with a secret of at least 32 bytes.
 - `chopin db seed` — run seed data (via `CHOPIN_SEED=1 cargo run -- --seed`).
 - `chopin check` — architectural linter.
 - `chopin deploy docker` — optimized Dockerfile generation.
@@ -147,6 +147,7 @@ fn main() {
 ```rust
 use chopin_core::{Chopin, Context, Response};
 use chopin_macros::get;
+use chopin_orm::{Model, builder::ColumnTrait}; // `Post` derives `Model`
 
 #[get("/posts/:id")]
 fn show_post(ctx: Context) -> Response {
@@ -154,7 +155,7 @@ fn show_post(ctx: Context) -> Response {
         Ok(v) => v,
         Err(r) => return r,   // 400 Bad Request
     };
-    match Post::find_by_id(chopin_pg::pool(), id) {
+    match Post::find().filter(PostColumn::id.eq(id)).one(chopin_pg::pool()) {
         Ok(Some(post)) => Response::json(&post),
         Ok(None)       => Response::new(404),
         Err(_)         => Response::new(500),

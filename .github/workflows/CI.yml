@@ -46,10 +46,16 @@ jobs:
           components: rustfmt, clippy
       - name: Run tests
         run: cargo test --verbose --workspace --exclude chopin-pg --exclude chopin-orm
+      - name: Run chopin-core TLS tests
+        run: cargo test -p chopin-core --features tls
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy
         run: cargo clippy --all --all-targets -- -D warnings
+      - name: Check docs (broken intra-doc links, invalid HTML)
+        run: cargo doc --workspace --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   # A.8: io-uring feature tests on Linux only
   test-iouring:
@@ -62,9 +68,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@stable
+      # All targets, not just --lib: the integration tests are what run the
+      # io_uring event loop against real sockets.
       - name: Test io-uring feature
-        run: cargo test -p chopin-core --features io-uring --lib
+        run: cargo test -p chopin-core --features io-uring
 
   # H.3: chopin-pg integration tests with Docker PostgreSQL
   test-pg:
@@ -92,14 +100,75 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust
         uses: dtolnay/rust-toolchain@nightly
+      # Unit + integration tests; the integration suites read PG_* from env.
       - name: Run chopin-pg tests
         env:
-          PG_HOST: localhost
+          PG_HOST: 127.0.0.1
           PG_PORT: 5432
           PG_USER: chopin
           PG_PASSWORD: chopin
           PG_DATABASE: chopin_test
-        run: cargo test -p chopin-pg --lib
+        run: cargo test -p chopin-pg
+      - name: Run chopin-orm tests
+        env:
+          PG_HOST: 127.0.0.1
+          PG_PORT: 5432
+          PG_USER: chopin
+          PG_PASSWORD: chopin
+        run: cargo test -p chopin-orm
+      # Includes the slow end-to-end test that generates a project with the
+      # CLI, compiles it, and applies its migrations.
+      - name: Run chopin-cli tests
+        env:
+          PG_HOST: 127.0.0.1
+          PG_PORT: 5432
+          PG_USER: chopin
+          PG_PASSWORD: chopin
+        run: cargo test -p chopin-cli -- --include-ignored
+
+  # Every feature must compile on its own (the `tls` feature once broke
+  # unnoticed because no job enabled it).
+  features:
+    name: Feature matrix (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14]
+    runs-on: ${{ matrix.os }}
+    if: |
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, 'chore: bump version')) ||
+      github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: clippy
+      - name: Install cargo-hack
+        uses: taiki-e/install-action@cargo-hack
+      - name: Check each feature
+        run: cargo hack check --workspace --each-feature --all-targets ${{ runner.os == 'macOS' && '--exclude-features io-uring' || '' }}
+      - name: Clippy with all features
+        run: cargo clippy --workspace --all-targets ${{ runner.os == 'macOS' && '--features chopin-core/tls,chopin-core/compression,chopin-core/logging,chopin-pg/tls,chopin-pg/chrono,chopin-pg/decimal' || '--all-features' }} -- -D warnings
+
+  # Build with dependencies resolved from scratch, the way a new user gets
+  # them (no Cargo.lock). Catches upstream releases that break our builds.
+  latest-deps:
+    name: Latest dependencies
+    runs-on: ubuntu-latest
+    if: |
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, 'chore: bump version')) ||
+      github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@nightly
+      - name: Update all dependencies to latest compatible versions
+        run: cargo update --verbose
+      - name: Check workspace
+        run: cargo check --workspace --all-targets
 
   # H.4: Criterion benchmarks smoke check (compile only)
   bench-check:
@@ -132,7 +201,7 @@ jobs:
   release:
     name: Release & Publish
     runs-on: macos-14
-    needs: test
+    needs: [test, test-iouring, test-pg, features, latest-deps]
     if: |
       (github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, 'chore: bump version')) ||
       (github.event_name == 'workflow_dispatch')

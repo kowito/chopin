@@ -2,18 +2,23 @@
 //!
 //! Pre-queue result sets with [`MockExecutor::push_result`]; they are consumed
 //! in FIFO order as queries run.  Inspect all executed SQL with
-//! [`MockExecutor::executed_queries`].
+//! [`MockExecutor::executed_queries`] and the bound values with
+//! [`MockExecutor::executed_params`].
+//!
+//! Every statement is checked before it is recorded: its `$n` placeholders
+//! must be exactly `$1..=$n` for the `n` parameters supplied, otherwise the
+//! call fails — so placeholder-numbering bugs surface in unit tests.
 //!
 //! ```rust,ignore
 //! use chopin_orm::MockExecutor;
 //!
 //! let mut mock = MockExecutor::new();
-//! mock.push_result(vec![/* Row::mock(...) */]);
+//! mock.push_result(vec![/* mock_row!(...) */]);
 //!
-//! let users = User::query().fetch_all(&mut mock)?;
+//! let users = User::find().all(&mut mock)?;
 //! assert_eq!(mock.executed_queries[0].0, "SELECT ...");
 //! ```
-use crate::{Executor, OrmResult};
+use crate::{Executor, OrmResult, PgValue};
 use chopin_pg::Row;
 use std::collections::VecDeque;
 
@@ -23,6 +28,9 @@ use std::collections::VecDeque;
 pub struct MockExecutor {
     /// Records all executed queries as `(sql, param_count)` tuples.
     pub executed_queries: Vec<(String, usize)>,
+    /// The parameter values bound to each entry of `executed_queries`
+    /// (same index).
+    pub executed_params: Vec<Vec<PgValue>>,
     mocked_results: VecDeque<Vec<Row>>,
 }
 
@@ -30,6 +38,7 @@ impl MockExecutor {
     pub fn new() -> Self {
         Self {
             executed_queries: Vec::new(),
+            executed_params: Vec::new(),
             mocked_results: VecDeque::new(),
         }
     }
@@ -44,10 +53,27 @@ impl MockExecutor {
         self.mocked_results.len()
     }
 
+    /// Returns the SQL and parameter values of the most recent statement.
+    pub fn last_query(&self) -> Option<(&str, &[PgValue])> {
+        let (sql, _) = self.executed_queries.last()?;
+        let params = self.executed_params.last()?;
+        Some((sql.as_str(), params.as_slice()))
+    }
+
     /// Clears all recorded queries and remaining mocked results.
     pub fn reset(&mut self) {
         self.executed_queries.clear();
+        self.executed_params.clear();
         self.mocked_results.clear();
+    }
+
+    fn record(&mut self, query: &str, params: &[&dyn chopin_pg::types::ToSql]) -> OrmResult<()> {
+        crate::sql::verify_placeholders(query, params.len())?;
+        self.executed_queries
+            .push((query.to_string(), params.len()));
+        self.executed_params
+            .push(params.iter().map(|p| p.to_sql()).collect());
+        Ok(())
     }
 }
 
@@ -59,8 +85,7 @@ impl Default for MockExecutor {
 
 impl Executor for MockExecutor {
     fn execute(&mut self, query: &str, params: &[&dyn chopin_pg::types::ToSql]) -> OrmResult<u64> {
-        self.executed_queries
-            .push((query.to_string(), params.len()));
+        self.record(query, params)?;
         Ok(1)
     }
 
@@ -69,8 +94,7 @@ impl Executor for MockExecutor {
         query: &str,
         params: &[&dyn chopin_pg::types::ToSql],
     ) -> OrmResult<Vec<Row>> {
-        self.executed_queries
-            .push((query.to_string(), params.len()));
+        self.record(query, params)?;
         if let Some(rows) = self.mocked_results.pop_front() {
             Ok(rows)
         } else {
@@ -86,14 +110,13 @@ impl Executor for MockExecutor {
 macro_rules! mock_row {
     ( $( $name:expr => $val:expr ),* $(,)? ) => {
         {
-            use chopin_pg::types::ToParam;
-            let mut names = Vec::new();
-            let mut vals: Vec<chopin_pg::PgValue> = Vec::new();
+            let mut names: Vec<&str> = Vec::new();
+            let mut vals: Vec<$crate::PgValue> = Vec::new();
             $(
                 names.push($name);
-                vals.push($val.to_param());
+                vals.push($crate::ToSql::to_sql(&$val));
             )*
-            chopin_pg::Row::mock(&names, &vals)
+            $crate::Row::mock(&names, &vals)
         }
     };
 }
@@ -131,10 +154,23 @@ mod tests {
         assert_eq!(results[0].name, "Alice");
         assert_eq!(results[1].name, "Bob");
         assert_eq!(mock.executed_queries.len(), 1);
-        assert!(
-            mock.executed_queries[0]
-                .0
-                .contains("SELECT id, name FROM tester WHERE id > $1")
+        assert_eq!(
+            mock.executed_queries[0].0,
+            "SELECT \"id\", \"name\" FROM \"tester\" WHERE \"tester\".\"id\" > $1"
         );
+        assert_eq!(mock.executed_params[0], vec![PgValue::Int4(0)]);
+        assert_eq!(mock.last_query().unwrap().1, &[PgValue::Int4(0)][..]);
+    }
+
+    #[test]
+    fn test_mock_executor_rejects_placeholder_mismatch() {
+        let mut mock = MockExecutor::new();
+        assert!(mock.execute("SELECT $1, $2", &[&1i32]).is_err());
+        assert!(mock.execute("SELECT 1", &[&1i32]).is_err());
+        assert!(mock.query("SELECT '$1'", &[]).is_ok());
+        assert_eq!(mock.executed_queries.len(), 1);
+        assert_eq!(mock.executed_params.len(), 1);
+        mock.reset();
+        assert!(mock.executed_queries.is_empty() && mock.executed_params.is_empty());
     }
 }

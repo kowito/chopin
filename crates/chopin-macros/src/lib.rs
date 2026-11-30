@@ -84,22 +84,39 @@ pub fn derive_into_response(input: TokenStream) -> TokenStream {
         }
     };
 
-    let arms = data_enum.variants.iter().map(|variant| {
+    let mut arms = Vec::with_capacity(data_enum.variants.len());
+    for variant in &data_enum.variants {
         let variant_name = &variant.ident;
 
-        // Read #[status(N)], default 500.
-        let status_code: u16 = variant
-            .attrs
-            .iter()
-            .find_map(|attr| {
-                if !attr.path().is_ident("status") {
-                    return None;
+        // Read #[status(N)], default 500.  A malformed or out-of-range status
+        // is a compile error rather than a silent 500.
+        let mut status_code = 500u16;
+        for attr in variant.attrs.iter().filter(|a| a.path().is_ident("status")) {
+            let parsed = attr.parse_args::<syn::LitInt>().and_then(|lit| {
+                let code: u16 = lit.base10_parse()?;
+                if (100..=599).contains(&code) {
+                    Ok(code)
+                } else {
+                    Err(syn::Error::new_spanned(
+                        &lit,
+                        "HTTP status must be 100..=599",
+                    ))
                 }
-                attr.parse_args::<syn::LitInt>().ok()?.base10_parse().ok()
-            })
-            .unwrap_or(500u16);
+            });
+            match parsed {
+                Ok(code) => status_code = code,
+                Err(e) => {
+                    return syn::Error::new(
+                        e.span(),
+                        format!("invalid #[status(...)]: {e} — expected e.g. #[status(404)]"),
+                    )
+                    .to_compile_error()
+                    .into();
+                }
+            }
+        }
 
-        match &variant.fields {
+        arms.push(match &variant.fields {
             Fields::Unit => quote! {
                 #name::#variant_name => ::chopin_core::http::Response::new(#status_code),
             },
@@ -109,8 +126,8 @@ pub fn derive_into_response(input: TokenStream) -> TokenStream {
             Fields::Named(_) => quote! {
                 #name::#variant_name { .. } => ::chopin_core::http::Response::new(#status_code),
             },
-        }
-    });
+        });
+    }
 
     TokenStream::from(quote! {
         impl From<#name> for ::chopin_core::http::Response {
@@ -197,53 +214,19 @@ pub fn connect(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// # Requirements
 /// - `chopin_auth` must be a dependency of the consuming crate.
-/// - [`chopin_auth::init_jwt_manager`] must be called before the server starts.
-/// - The claims type must implement [`chopin_auth::HasJti`].
-/// - The claims type must implement [`chopin_auth::middleware::RoleCheck<R>`]
-///   for the given role type (satisfied automatically by [`chopin_auth::StandardClaims<R>`]).
+/// - `chopin_auth::init_jwt_manager` must be called before the server starts.
+/// - The claims type must implement `chopin_auth::HasJti`.
+/// - The claims type must implement `chopin_auth::middleware::RoleCheck<R>`
+///   for the given role type (satisfied automatically by `chopin_auth::StandardClaims<R>`).
 #[proc_macro_attribute]
 pub fn require_role(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = parse_macro_input!(attr as RequireRoleArgs);
-    let mut func = parse_macro_input!(item as ItemFn);
-
-    let claims_type = &args.claims_type;
+    let func = parse_macro_input!(item as ItemFn);
     let role_expr = &args.role_expr;
-    let ctx_ident = first_param_ident(&func);
-
-    let original_stmts = func.block.stmts.clone();
-
-    let new_block: syn::Block = syn::parse_quote! {
-        {
-            let __chopin_token = (0..#ctx_ident.req.header_count as usize)
-                .find_map(|__ci| {
-                    let (__ck, __cv) = #ctx_ident.req.headers[__ci];
-                    if __ck.eq_ignore_ascii_case("Authorization") {
-                        __cv.strip_prefix("Bearer ")
-                    } else {
-                        None
-                    }
-                });
-            let Some(__chopin_token) = __chopin_token else {
-                return ::chopin_core::http::Response::new(401);
-            };
-            let Some(__chopin_mgr) = ::chopin_auth::extractor::GLOBAL_JWT_MANAGER.get() else {
-                return ::chopin_core::http::Response::server_error();
-            };
-            let __chopin_claims = match __chopin_mgr.decode::<#claims_type>(__chopin_token) {
-                ::std::result::Result::Ok(__c) => __c,
-                ::std::result::Result::Err(_) => {
-                    return ::chopin_core::http::Response::new(401);
-                }
-            };
-            if !::chopin_auth::middleware::RoleCheck::has_role(&__chopin_claims, &#role_expr) {
-                return ::chopin_core::http::Response::new(403);
-            }
-            #(#original_stmts)*
-        }
+    let check = quote! {
+        ::chopin_auth::middleware::RoleCheck::has_role(&__chopin_claims, &#role_expr)
     };
-
-    *func.block = new_block;
-    TokenStream::from(quote! { #func })
+    wrap_with_guard(func, &args.claims_type, check)
 }
 
 // ─── #[require_scope] ─────────────────────────────────────────────────────────
@@ -270,31 +253,47 @@ pub fn require_role(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// # Requirements
 /// - `chopin_auth` must be a dependency of the consuming crate.
-/// - [`chopin_auth::init_jwt_manager`] must be called before the server starts.
-/// - The claims type must implement [`chopin_auth::middleware::ScopeCheck`]
-///   (satisfied automatically by [`chopin_auth::StandardClaims<R>`]).
+/// - `chopin_auth::init_jwt_manager` must be called before the server starts.
+/// - The claims type must implement `chopin_auth::middleware::ScopeCheck`
+///   (satisfied automatically by `chopin_auth::StandardClaims<R>`).
 #[proc_macro_attribute]
 pub fn require_scope(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = parse_macro_input!(attr as RequireScopeArgs);
-    let mut func = parse_macro_input!(item as ItemFn);
-
-    let claims_type = &args.claims_type;
+    let func = parse_macro_input!(item as ItemFn);
     let scope = &args.scope;
-    let ctx_ident = first_param_ident(&func);
+    let check = quote! {
+        ::chopin_auth::middleware::ScopeCheck::has_scope(&__chopin_claims, #scope)
+    };
+    wrap_with_guard(func, &args.claims_type, check)
+}
 
+/// Rewrite `func` so it first authenticates the bearer token as
+/// `claims_type`, answers 401/403 itself on failure, and only then runs the
+/// original body.  The body runs inside a closure with the handler's original
+/// return type (so `return` and `?` keep their meaning, whatever that type
+/// is); the function itself now returns `Response` via `IntoResponse`.
+fn wrap_with_guard(
+    mut func: ItemFn,
+    claims_type: &syn::Type,
+    check: proc_macro2::TokenStream,
+) -> TokenStream {
+    let ctx_ident = first_param_ident(&func);
     let original_stmts = func.block.stmts.clone();
+    let body_ret = match &func.sig.output {
+        syn::ReturnType::Default => quote! { () },
+        syn::ReturnType::Type(_, ty) => quote! { #ty },
+    };
 
     let new_block: syn::Block = syn::parse_quote! {
         {
-            let __chopin_token = (0..#ctx_ident.req.header_count as usize)
-                .find_map(|__ci| {
-                    let (__ck, __cv) = #ctx_ident.req.headers[__ci];
-                    if __ck.eq_ignore_ascii_case("Authorization") {
-                        __cv.strip_prefix("Bearer ")
-                    } else {
-                        None
-                    }
-                });
+            let __chopin_token = (0..#ctx_ident.req.header_count as usize).find_map(|__ci| {
+                let (__ck, __cv) = #ctx_ident.req.headers[__ci];
+                if __ck.eq_ignore_ascii_case("Authorization") {
+                    ::chopin_auth::extractor::bearer_token(__cv)
+                } else {
+                    None
+                }
+            });
             let Some(__chopin_token) = __chopin_token else {
                 return ::chopin_core::http::Response::new(401);
             };
@@ -307,14 +306,17 @@ pub fn require_scope(attr: TokenStream, item: TokenStream) -> TokenStream {
                     return ::chopin_core::http::Response::new(401);
                 }
             };
-            if !::chopin_auth::middleware::ScopeCheck::has_scope(&__chopin_claims, #scope) {
+            if !(#check) {
                 return ::chopin_core::http::Response::new(403);
             }
-            #(#original_stmts)*
+            #[allow(clippy::redundant_closure_call, clippy::result_large_err)]
+            let __chopin_body = (move || -> #body_ret { #(#original_stmts)* })();
+            ::chopin_core::http::IntoResponse::into_response(__chopin_body)
         }
     };
 
     *func.block = new_block;
+    func.sig.output = syn::parse_quote! { -> ::chopin_core::http::Response };
     TokenStream::from(quote! { #func })
 }
 
@@ -376,8 +378,10 @@ fn generate_route(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     let method_ident = syn::Ident::new(method, proc_macro2::Span::call_site());
 
     // Generate a trampoline name that is unlikely to clash with user symbols.
+    // The method is part of the name so one handler can carry several route
+    // attributes (e.g. `#[get("/x")]` and `#[head("/x")]`).
     let trampoline_name = syn::Ident::new(
-        &format!("__chopin_{}_h", fn_name),
+        &format!("__chopin_{}_{}_h", fn_name, method.to_ascii_lowercase()),
         proc_macro2::Span::call_site(),
     );
 

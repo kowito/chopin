@@ -15,20 +15,22 @@
 - **Zero external dependencies** — all crypto (SCRAM-SHA-256), codec, and protocol are hand-written
 - **Thread-per-core** — each worker owns its connections and pool; no `Arc`, no `Mutex`
 - **Synchronous non-blocking I/O** — sockets in NB mode with poll-based application-level timeouts
-- **Extended Query Protocol** — prepared statements with binary parameter encoding
-- **Statement cache** — FNV-1a hash-based with LRU eviction and configurable capacity
+- **Extended Query Protocol** — prepared statements with binary parameter encoding; binary parameters are declared with their exact type (an `i32` can be bound to a `bigint` column or `$1::int8`), text parameters are typed by the server
+- **Statement cache** — keyed by the full SQL text and parameter types (no hash-collision risk), LRU eviction and configurable capacity; statements invalidated on the server (`ALTER TABLE`, `DEALLOCATE`) are evicted and re-prepared automatically
 - **Connection pool** — `PgPool` with checkout timeout, idle/max lifetime, test-on-checkout, auto-reconnect
 - **COPY protocol** — bulk `COPY IN`/`COPY OUT` with streaming `CopyWriter`/`CopyReader`
 - **LISTEN/NOTIFY** — async notification support with buffered delivery
 - **Transactions** — `begin`/`commit`/`rollback`, savepoints, nested transactions, closure-based API
 - **22 PostgreSQL types** — Bool, Int2/4/8, Float4/8, Text, Bytes, Json, Jsonb, Uuid, Date, Time, Timestamp, Timestamptz, Interval, Inet, Numeric, MacAddr, Point, Range, Array
-- **Binary wire format** — per-parameter format codes with binary result decoding
+- **Binary wire format** — per-parameter format codes; result columns are requested in binary where the driver has a binary decoder and in text otherwise (ranges, money, geometric types, records, … arrive as the server's text rendering)
+- **Hardened decoding** — every server message and binary value is parsed with bounds checks (malformed or hostile input is an error, never a panic); text parsers handle UTC offsets, `infinity`, BC dates and every `IntervalStyle`
+- **Connect timeout** — `PgConfig::connect_timeout` (URL `connect_timeout=`) bounds TCP connect (all resolved addresses), TLS and authentication; `PgPoolConfig::connection_timeout` applies to pooled connections
 - **SCRAM-SHA-256 auth** — zero-dep implementation; cleartext password also supported
 - **TLS / SSL** — optional `tls` feature; rustls-backed with `sslmode=prefer|require|verify-full`; custom CA bundle for AWS RDS and other private PKI environments
 - **Unix domain sockets** — `PgConfig.socket_dir` or `?host=` URL parameter
 - **Error classification** — `ErrorClass::Transient`/`Permanent`/`Client`/`Pool` with SQLSTATE mapping; `PgError::BufferOverflow` returned (not panicked) when a server message exceeds the 16 MB safety limit
 - **Retry helper** — `retry(max_retries, || { ... })` with transient error detection
-- **Production hardening** — broken connection flag, TCP_NODELAY, zero-copy writes, `Rc<ColumnDesc>` sharing, response buffer overflow protection (`BufferOverflow` error + OOM guard)
+- **Production hardening** — broken connection flag, TCP_NODELAY, zero-copy writes, `Arc<ColumnDesc>` sharing, response buffer overflow protection (`BufferOverflow` error + OOM guard)
 
 ## 🚀 Benchmarks
 
@@ -192,6 +194,12 @@ for notif in conn.drain_notifications() {
 conn.unlisten("events")?;
 ```
 
+Channel names are sent as quoted identifiers (`listen`/`unlisten`) and bound
+parameters (`notify` runs `SELECT pg_notify($1, $2)`), so any channel name or
+payload is safe to pass and is matched exactly (case-sensitive). Unquoted
+names in raw SQL are folded to lower case by PostgreSQL: `NOTIFY Events` from
+SQL reaches `listen("events")`. Savepoint names are quoted the same way.
+
 ## 🔄 Transactions
 
 ```rust
@@ -205,7 +213,8 @@ conn.transaction(|tx| {
 // Manual control
 conn.begin()?;
 conn.execute("INSERT INTO users (name) VALUES ($1)", &[&"Charlie"])?;
-conn.commit()?;
+conn.commit()?; // Err (SQLSTATE 25P02) if the server rolled back instead,
+                // e.g. because an earlier statement in it failed
 
 // Savepoints
 conn.begin()?;
@@ -255,6 +264,11 @@ conn.transaction(|tx| {
 ## 🔐 Authentication
 
 - **SCRAM-SHA-256** — fully implemented with zero external dependencies
+- **SASLprep** — PostgreSQL normalises non-ASCII passwords with SASLprep (RFC 4013) before hashing them. ASCII passwords work as is; for non-ASCII ones enable the `saslprep` feature (adds the `stringprep` crate):
+
+  ```toml
+  chopin-pg = { version = "*", features = ["saslprep"] }
+  ```
 - **Cleartext password** — supported
 - **MD5** — recognized but returns an error (not implemented)
 
@@ -272,9 +286,11 @@ chopin-pg = { version = "*", features = ["tls"] }
 | `sslmode` | Behaviour |
 |---|---|
 | `disable` | Never use TLS. Fail if the server requires it. |
-| `prefer` *(default)* | Try TLS first; fall back to plaintext if the server rejects it. |
+| `allow`, `prefer` *(default)* | Try TLS first; fall back to plaintext if the server rejects it. |
 | `require` | Require TLS and verify the server certificate against the configured CA bundle. Fail if TLS is unavailable. |
 | `verify-full` | Require TLS, verify the certificate, **and** verify that the hostname matches the certificate's CN/SAN. Recommended for production / AWS RDS. |
+
+Any other `sslmode` value is an error. Without the `tls` feature, `require`, `verify-ca` and `verify-full` fail with an error instead of connecting in plaintext.
 
 ### Connecting to AWS RDS
 
@@ -329,7 +345,7 @@ chopin-pg = { version = "*", features = ["tls"] }
 
 - When `ssl_root_cert` is set the Mozilla WebPKI root store is **replaced** by the custom bundle. This is required for services backed by a private CA (AWS RDS, Azure Database, Cloud SQL, etc.).
 - `verify-ca` is accepted as an alias for `require` in URL parsing (cert check without hostname verification).
-- Channel binding (`SCRAM-SHA-256-PLUS`) is automatically used when TLS is active and the server advertises support — the server's certificate hash is extracted for the `tls-server-end-point` binding type.
+- Channel binding (`SCRAM-SHA-256-PLUS`) is automatically used when TLS is active and the server advertises support. The `tls-server-end-point` data is the server certificate hashed with its signature algorithm's hash (SHA-256/384/512; MD5 and SHA-1 become SHA-256), as the server computes it. Certificates without such a hash (Ed25519) authenticate without channel binding.
 
 ## 🔌 Connection Pool Sizing for High Concurrency
 

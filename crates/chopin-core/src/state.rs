@@ -48,7 +48,7 @@ thread_local! {
 
 /// Store a per-thread value of type `T`.
 ///
-/// Call this inside [`Chopin::with_worker_init`] to initialise state once per worker
+/// Call this inside [`Chopin::with_worker_init`](crate::Chopin::with_worker_init) to initialise state once per worker
 /// thread before the event loop starts. Calling again replaces the previous value.
 ///
 /// ## Example

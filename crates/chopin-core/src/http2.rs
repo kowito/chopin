@@ -25,8 +25,7 @@ pub fn is_h2c_upgrade(req: &crate::http::Request<'_>) -> bool {
     let mut has_upgrade = false;
     let mut has_settings = false;
 
-    for i in 0..req.header_count as usize {
-        let (name, val) = req.headers[i];
+    for &(name, val) in req.headers.iter().take(req.header_count as usize) {
         if name.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("h2c") {
             has_upgrade = true;
         } else if name.eq_ignore_ascii_case("http2-settings") {
@@ -190,7 +189,17 @@ pub fn decode_frame(buf: &[u8], max_frame_size: u32) -> Result<(Frame, usize), H
 }
 
 /// Encode a frame (header + payload) into a byte vector.
+///
+/// # Panics
+/// If `payload` is longer than the 24-bit frame length field allows
+/// (2^24 − 1 bytes): the length would be silently truncated and desync the
+/// connection.  Callers must split large payloads into multiple frames.
 pub fn encode_frame(frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+    assert!(
+        payload.len() <= MAX_FRAME_SIZE_LIMIT as usize,
+        "HTTP/2 frame payload of {} bytes exceeds the 24-bit length field",
+        payload.len()
+    );
     let header = FrameHeader {
         length: payload.len() as u32,
         frame_type,
@@ -230,23 +239,38 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Parse a SETTINGS frame payload into individual settings.
+    /// Parse a SETTINGS frame payload, starting from the protocol defaults.
     /// Each setting is a 16-bit identifier + 32-bit value (6 bytes).
     pub fn from_payload(payload: &[u8]) -> Result<Self, H2Error> {
+        let mut s = Self::default();
+        s.apply_payload(payload)?;
+        Ok(s)
+    }
+
+    /// Apply a SETTINGS frame payload on top of the current values.  Later
+    /// SETTINGS frames only change the parameters they carry (RFC 9113
+    /// §6.5.3), so use this — not [`from_payload`](Self::from_payload) — for
+    /// every frame after the first.
+    pub fn apply_payload(&mut self, payload: &[u8]) -> Result<(), H2Error> {
         if !payload.len().is_multiple_of(6) {
             return Err(H2Error::ProtocolError(
                 "SETTINGS payload must be multiple of 6 bytes",
             ));
         }
 
-        let mut s = Self::default();
-        for chunk in payload.chunks_exact(6) {
+        let s = self;
+        for chunk in payload.as_chunks::<6>().0 {
             let id = u16::from_be_bytes([chunk[0], chunk[1]]);
             let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
 
             match id {
                 SETTINGS_HEADER_TABLE_SIZE => s.header_table_size = val,
-                SETTINGS_ENABLE_PUSH => s.enable_push = val != 0,
+                SETTINGS_ENABLE_PUSH => {
+                    if val > 1 {
+                        return Err(H2Error::ProtocolError("ENABLE_PUSH must be 0 or 1"));
+                    }
+                    s.enable_push = val == 1;
+                }
                 SETTINGS_MAX_CONCURRENT_STREAMS => s.max_concurrent_streams = val,
                 SETTINGS_INITIAL_WINDOW_SIZE => {
                     if val > 0x7FFF_FFFF {
@@ -264,15 +288,18 @@ impl Settings {
                 _ => {} // Unknown settings MUST be ignored (RFC 9113 §6.5.2)
             }
         }
-        Ok(s)
+        Ok(())
     }
 
     /// Encode server settings into a SETTINGS frame payload.
+    ///
+    /// `ENABLE_PUSH` is always sent as 0: a server must not send 1
+    /// (RFC 9113 §6.5.2) and clients treat it as a connection error.
     pub fn to_payload(&self) -> Vec<u8> {
         let mut payload = Vec::with_capacity(36);
         let settings = [
             (SETTINGS_HEADER_TABLE_SIZE, self.header_table_size),
-            (SETTINGS_ENABLE_PUSH, self.enable_push as u32),
+            (SETTINGS_ENABLE_PUSH, 0),
             (SETTINGS_MAX_CONCURRENT_STREAMS, self.max_concurrent_streams),
             (SETTINGS_INITIAL_WINDOW_SIZE, self.initial_window_size),
             (SETTINGS_MAX_FRAME_SIZE, self.max_frame_size),
@@ -313,7 +340,14 @@ pub fn rst_stream_frame(stream_id: u32, error_code: u32) -> Vec<u8> {
 }
 
 /// Build a WINDOW_UPDATE frame.
+///
+/// # Panics
+/// If `increment` is 0 (a protocol error for the receiver, RFC 9113 §6.9).
 pub fn window_update_frame(stream_id: u32, increment: u32) -> Vec<u8> {
+    assert!(
+        increment & 0x7FFF_FFFF != 0,
+        "WINDOW_UPDATE increment must be non-zero"
+    );
     let val = increment & 0x7FFF_FFFF;
     encode_frame(FRAME_WINDOW_UPDATE, 0, stream_id, &val.to_be_bytes())
 }
@@ -385,12 +419,34 @@ mod tests {
     }
 
     #[test]
+    fn test_settings_validation_and_incremental_update() {
+        let setting = |id: u16, val: u32| {
+            let mut p = id.to_be_bytes().to_vec();
+            p.extend_from_slice(&val.to_be_bytes());
+            p
+        };
+        assert!(Settings::from_payload(&setting(SETTINGS_ENABLE_PUSH, 7)).is_err());
+        let mut s = Settings::from_payload(&setting(SETTINGS_MAX_CONCURRENT_STREAMS, 5)).unwrap();
+        // A later SETTINGS frame changes only what it carries.
+        s.apply_payload(&setting(SETTINGS_HEADER_TABLE_SIZE, 0))
+            .unwrap();
+        assert_eq!(s.max_concurrent_streams, 5);
+        assert_eq!(s.header_table_size, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "24-bit length")]
+    fn test_encode_frame_rejects_oversized_payload() {
+        let _ = encode_frame(FRAME_DATA, 0, 1, &vec![0; (1 << 24) as usize]);
+    }
+
+    #[test]
     fn test_settings_default_roundtrip() {
         let settings = Settings::default();
         let payload = settings.to_payload();
         let parsed = Settings::from_payload(&payload).unwrap();
         assert_eq!(parsed.header_table_size, 4096);
-        assert!(parsed.enable_push);
+        assert!(!parsed.enable_push, "a server never advertises push");
         assert_eq!(parsed.max_concurrent_streams, 100);
         assert_eq!(parsed.initial_window_size, 65_535);
         assert_eq!(parsed.max_frame_size, 16_384);

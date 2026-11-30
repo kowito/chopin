@@ -18,12 +18,12 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::auth::ScramClient;
@@ -31,13 +31,17 @@ use crate::codec;
 use crate::error::{PgError, PgResult};
 use crate::protocol::*;
 use crate::row::Row;
-use crate::statement::{CacheStats, StatementCache};
+use crate::statement::{CacheStats, PreparedStatement, StatementCache};
 #[cfg(feature = "tls")]
 use crate::tls;
-use crate::types::{PgValue, ToSql};
+use crate::types::{self, PgValue, ToSql};
 
 /// Default I/O timeout for poll operations (5 seconds).
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default bound on establishing a connection: TCP connect, TLS handshake,
+/// startup and authentication together (10 seconds).
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ─── SecretString ─────────────────────────────────────────────
 
@@ -118,7 +122,7 @@ enum PgStream {
     #[cfg(unix)]
     Unix(UnixStream),
     #[cfg(feature = "tls")]
-    Tls(tls::TlsStream),
+    Tls(Box<tls::TlsStream>),
 }
 
 impl Read for PgStream {
@@ -217,6 +221,14 @@ pub struct PgConfig {
     pub read_buf_size: usize,
     /// Initial write buffer size in bytes. Default: 64 KiB.
     pub write_buf_size: usize,
+    /// Upper bound on establishing a connection — resolving and connecting
+    /// to every address of `host` in turn, the TLS handshake, startup and
+    /// authentication — after which [`PgConnection::connect`] fails with
+    /// [`PgError::Timeout`].  `None` disables the overall deadline (each
+    /// read of the handshake is then still bounded by the I/O timeout).
+    /// Default: 10 seconds; URL parameter `connect_timeout` (seconds, `0` =
+    /// no deadline).
+    pub connect_timeout: Option<Duration>,
     /// SSL/TLS mode. Only effective when the `tls` feature is enabled.
     /// Default: `Prefer` (try TLS, fall back to plaintext).
     #[cfg(feature = "tls")]
@@ -243,11 +255,19 @@ impl PgConfig {
             application_name: None,
             read_buf_size: 64 * 1024,
             write_buf_size: 64 * 1024,
+            connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
             #[cfg(feature = "tls")]
             ssl_mode: tls::SslMode::default(),
             #[cfg(feature = "tls")]
             ssl_root_cert: None,
         }
+    }
+
+    /// Bound the whole connection establishment (see
+    /// [`connect_timeout`](Self::connect_timeout)); `None` disables it.
+    pub fn with_connect_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.connect_timeout = timeout;
+        self
     }
 
     /// Set a Unix domain socket directory for the connection.
@@ -306,7 +326,18 @@ impl PgConfig {
     ///
     /// IPv6 addresses must use bracket notation: `postgres://user:pass@[::1]:5432/db`
     ///
-    /// Passwords containing `@` or `:` must be percent-encoded.
+    /// Passwords containing `@` or `:` must be percent-encoded.  Percent-
+    /// encoded and raw non-ASCII characters are decoded as UTF-8 (a
+    /// component that is not valid UTF-8 after decoding is an error).
+    ///
+    /// Query parameters: `host` (Unix socket directory), `application_name`,
+    /// `connect_timeout` (seconds; `0` = no deadline), `sslmode` and
+    /// `sslrootcert`.  `sslmode` accepts the libpq values `disable`,
+    /// `allow`, `prefer`, `require`, `verify-ca` and `verify-full`; any
+    /// other value is an error.  Without the `tls` feature, `require`,
+    /// `verify-ca` and `verify-full` are errors (instead of silently
+    /// connecting without TLS), and `allow` / `prefer` connect in plaintext.
+    /// With it, `allow` behaves like `prefer` (TLS first).
     pub fn from_url(url: &str) -> PgResult<Self> {
         let url = url
             .strip_prefix("postgres://")
@@ -334,35 +365,63 @@ impl PgConfig {
         // Parse query params for socket dir, sslmode, and sslrootcert
         let mut socket_dir: Option<String> = None;
         let mut application_name: Option<String> = None;
+        let mut connect_timeout = Some(DEFAULT_CONNECT_TIMEOUT);
         #[cfg(feature = "tls")]
         let mut ssl_mode = tls::SslMode::default();
         #[cfg(feature = "tls")]
         let mut ssl_root_cert: Option<String> = None;
         if !query_part.is_empty() {
             for param in query_part.split('&') {
-                if let Some(value) = param.strip_prefix("host=")
-                    && value.starts_with('/')
-                {
-                    socket_dir = Some(value.to_string());
+                if let Some(value) = param.strip_prefix("host=") {
+                    let value = percent_decode(value)?;
+                    if value.starts_with('/') {
+                        socket_dir = Some(value);
+                    }
                 }
                 if let Some(value) = param.strip_prefix("application_name=") {
-                    application_name = Some(percent_decode(value));
+                    application_name = Some(percent_decode(value)?);
                 }
-                #[cfg(feature = "tls")]
-                if let Some(value) = param.strip_prefix("sslmode=")
-                    && let Some(mode) = tls::SslMode::parse(value)
-                {
-                    ssl_mode = mode;
+                if let Some(value) = param.strip_prefix("connect_timeout=") {
+                    let secs: u64 = percent_decode(value)?.trim().parse().map_err(|_| {
+                        PgError::Protocol(format!("invalid connect_timeout {:?} in URL", value))
+                    })?;
+                    connect_timeout = (secs > 0).then(|| Duration::from_secs(secs));
+                }
+                if let Some(value) = param.strip_prefix("sslmode=") {
+                    let value = percent_decode(value)?;
+                    #[cfg(feature = "tls")]
+                    {
+                        ssl_mode = tls::SslMode::parse(&value).ok_or_else(|| {
+                            PgError::Protocol(format!("invalid sslmode {:?} in URL", value))
+                        })?;
+                    }
+                    #[cfg(not(feature = "tls"))]
+                    match value.as_str() {
+                        "disable" | "allow" | "prefer" => {}
+                        "require" | "verify-ca" | "verify_ca" | "verify-full" | "verify_full" => {
+                            return Err(PgError::Protocol(format!(
+                                "sslmode={} requires TLS, but chopin-pg was built without \
+                                 the `tls` feature",
+                                value
+                            )));
+                        }
+                        _ => {
+                            return Err(PgError::Protocol(format!(
+                                "invalid sslmode {:?} in URL",
+                                value
+                            )));
+                        }
+                    }
                 }
                 #[cfg(feature = "tls")]
                 if let Some(value) = param.strip_prefix("sslrootcert=") {
-                    ssl_root_cert = Some(percent_decode(value));
+                    ssl_root_cert = Some(percent_decode(value)?);
                 }
             }
         }
 
         // Decode percent-encoded host (e.g., %2Fvar%2Frun -> /var/run)
-        let decoded_host = percent_decode(hostport);
+        let decoded_host = percent_decode(hostport)?;
         let is_unix_path = decoded_host.starts_with('/');
         if is_unix_path {
             socket_dir = Some(decoded_host);
@@ -402,13 +461,14 @@ impl PgConfig {
         Ok(Self {
             host,
             port,
-            user: percent_decode(user),
-            password: SecretString::new(percent_decode(password)),
-            database: percent_decode(database),
+            user: percent_decode(user)?,
+            password: SecretString::new(percent_decode(password)?),
+            database: percent_decode(database)?,
             socket_dir,
             application_name,
             read_buf_size: 64 * 1024,
             write_buf_size: 64 * 1024,
+            connect_timeout,
             #[cfg(feature = "tls")]
             ssl_mode,
             #[cfg(feature = "tls")]
@@ -417,24 +477,69 @@ impl PgConfig {
     }
 }
 
-/// Minimal percent-decoding for URL host component.
-fn percent_decode(input: &str) -> String {
-    let mut result = String::with_capacity(input.len());
+/// Quote `ident` as an SQL identifier: wrap it in double quotes and double
+/// every embedded double quote, so the server always parses it as exactly
+/// one identifier with exactly this spelling (case preserved, no keyword or
+/// SQL interpretation).
+///
+/// Fails for an empty identifier or one containing a NUL byte, neither of
+/// which PostgreSQL can represent.
+///
+/// ```
+/// use chopin_pg::quote_ident;
+/// assert_eq!(quote_ident("orders").unwrap(), r#""orders""#);
+/// assert_eq!(quote_ident(r#"a"; DROP TABLE t; --"#).unwrap(), r#""a""; DROP TABLE t; --""#);
+/// assert!(quote_ident("a\0b").is_err());
+/// ```
+pub fn quote_ident(ident: &str) -> PgResult<String> {
+    if ident.is_empty() {
+        return Err(PgError::Protocol(
+            "invalid SQL identifier: must not be empty".to_string(),
+        ));
+    }
+    if ident.contains('\0') {
+        return Err(PgError::Protocol(
+            "invalid SQL identifier: must not contain a NUL byte".to_string(),
+        ));
+    }
+    let mut quoted = String::with_capacity(ident.len() + 2);
+    quoted.push('"');
+    for c in ident.chars() {
+        if c == '"' {
+            quoted.push('"');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    Ok(quoted)
+}
+
+/// Percent-decode a URL component: `%XX` escapes become the byte `0xXX`
+/// (a `%` not followed by two hex digits is kept literally), and the
+/// resulting bytes — together with any raw non-ASCII characters — must form
+/// valid UTF-8.
+fn percent_decode(input: &str) -> PgResult<String> {
     let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
             && let (Some(hi), Some(lo)) = (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2]))
         {
-            result.push((hi << 4 | lo) as char);
+            out.push(hi << 4 | lo);
             i += 3;
             continue;
         }
-        result.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    result
+    // The message must not echo the input: it may be a password.
+    String::from_utf8(out).map_err(|_| {
+        PgError::Protocol(
+            "connection URL component is not valid UTF-8 after percent-decoding".to_string(),
+        )
+    })
 }
 
 fn hex_digit(b: u8) -> Option<u8> {
@@ -444,6 +549,108 @@ fn hex_digit(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// Time left until `deadline`, or [`PgError::Timeout`] once it has passed.
+fn time_left(deadline: Instant) -> PgResult<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(PgError::Timeout)
+    } else {
+        Ok(left)
+    }
+}
+
+/// Connect to `host:port`, trying every address it resolves to in turn
+/// (e.g. both `::1` and `127.0.0.1` for `localhost`), each attempt bounded
+/// by what is left until `deadline`.
+///
+/// (Name resolution itself uses the system resolver and cannot be
+/// interrupted.)
+fn connect_tcp(host: &str, port: u16, deadline: Option<Instant>) -> PgResult<TcpStream> {
+    let addrs = (host, port).to_socket_addrs().map_err(PgError::Io)?;
+    let mut last_err = None;
+    for addr in addrs {
+        let attempt = match deadline {
+            None => TcpStream::connect(addr),
+            Some(deadline) => TcpStream::connect_timeout(&addr, time_left(deadline)?),
+        };
+        match attempt {
+            Ok(tcp) => {
+                // Disable Nagle's algorithm for lower latency.
+                let _ = tcp.set_nodelay(true);
+                return Ok(tcp);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(match last_err {
+        Some(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            PgError::Timeout
+        }
+        Some(e) => PgError::Io(e),
+        None => PgError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("host {:?} did not resolve to any address", host),
+        )),
+    })
+}
+
+/// Open the transport to the server: a Unix socket, or TCP (with TLS when
+/// configured), within `deadline`.
+fn open_stream(config: &PgConfig, deadline: Option<Instant>) -> PgResult<PgStream> {
+    if let Some(ref socket_dir) = config.socket_dir {
+        #[cfg(unix)]
+        {
+            let socket_path = format!("{}/.s.PGSQL.{}", socket_dir, config.port);
+            let unix_stream = UnixStream::connect(&socket_path).map_err(PgError::Io)?;
+            return Ok(PgStream::Unix(unix_stream));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = socket_dir;
+            return Err(PgError::Protocol(
+                "Unix domain sockets are not supported on this platform".to_string(),
+            ));
+        }
+    }
+
+    let tcp = connect_tcp(&config.host, config.port, deadline)?;
+
+    #[cfg(feature = "tls")]
+    {
+        let root_cert = config.ssl_root_cert.as_deref();
+        let stream = match config.ssl_mode {
+            tls::SslMode::Disable => PgStream::Tcp(tcp),
+            tls::SslMode::Prefer => match tls::negotiate(tcp, &config.host, root_cert, deadline) {
+                Ok(tls::TlsNegotiateResult::Tls(tls_stream)) => PgStream::Tls(tls_stream),
+                Ok(tls::TlsNegotiateResult::Rejected(tcp)) => PgStream::Tcp(tcp),
+                Err(PgError::Timeout) => return Err(PgError::Timeout),
+                // TLS negotiation failed — reconnect plain-text
+                Err(_) => PgStream::Tcp(connect_tcp(&config.host, config.port, deadline)?),
+            },
+            tls::SslMode::Require | tls::SslMode::VerifyFull => {
+                match tls::negotiate(tcp, &config.host, root_cert, deadline)? {
+                    tls::TlsNegotiateResult::Tls(tls_stream) => PgStream::Tls(tls_stream),
+                    tls::TlsNegotiateResult::Rejected(_) => {
+                        return Err(PgError::Protocol(format!(
+                            "Server does not support SSL (sslmode={:?})",
+                            config.ssl_mode
+                        )));
+                    }
+                }
+            }
+        };
+        Ok(stream)
+    }
+
+    #[cfg(not(feature = "tls"))]
+    Ok(PgStream::Tcp(tcp))
 }
 
 /// A notification received via LISTEN/NOTIFY.
@@ -459,6 +666,43 @@ pub struct Notification {
 
 /// Type alias for a notice handler function pointer.
 type NoticeHandler = Box<dyn Fn(&str, &str, &str) + Send + Sync>;
+
+/// Where the connection is in the request/response cycle.
+///
+/// Every request the driver sends is answered by exactly one
+/// `ReadyForQuery`.  Until that message has been consumed the connection is
+/// *in flight*: unread responses to the request may still be on the wire or
+/// in `read_buf`, and handing the connection to the next operation would make
+/// it read those stale responses as its own.
+///
+/// Invariants maintained by [`PgConnection`]:
+/// - every operation starts with `begin_op()`: a broken connection is
+///   refused, and a connection left in flight (e.g. by a leaked COPY guard)
+///   is first brought back to `Idle` by [`PgConnection::recover`], which is
+///   bounded by the I/O timeout and marks the connection broken on failure;
+/// - every operation ends with `settle()`: if it failed while still in
+///   flight and the byte stream is still intact (e.g. a server error), the
+///   connection is recovered the same way;
+/// - any failure that leaves the byte stream in an unknown position (I/O
+///   error, timeout, closed socket, malformed message, partial write) marks
+///   the connection **broken** on the spot.  A broken connection never talks
+///   to the server again and is discarded by the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtoState {
+    /// No request outstanding; the server is waiting for a new command.
+    Idle,
+    /// A Sync-terminated (extended) or simple-Query request has been sent and
+    /// its `ReadyForQuery` has not been consumed yet.
+    AwaitingReady,
+    /// Extended-protocol messages were sent with Flush but no Sync (an open
+    /// cursor portal).  Recovery sends Sync, then drains.
+    NeedsSync,
+    /// The server is in COPY FROM STDIN mode.  Recovery sends CopyFail,
+    /// then drains.
+    CopyIn,
+    /// The server is streaming COPY TO STDOUT data.  Recovery drains.
+    CopyOut,
+}
 
 /// A synchronous PostgreSQL connection with poll-based non-blocking I/O.
 ///
@@ -487,9 +731,14 @@ pub struct PgConnection {
     io_timeout: Duration,
     /// Optional callback invoked when the server sends a NoticeResponse.
     notice_handler: Option<NoticeHandler>,
-    /// Flag set on fatal I/O errors. A broken connection must not be
-    /// returned to the pool; it will be discarded on drop.
+    /// Flag set when the protocol stream can no longer be trusted (I/O
+    /// error, timeout while waiting for the server, malformed message,
+    /// failed recovery).  A broken connection refuses all further
+    /// operations, must not be returned to the pool, and is discarded on
+    /// drop.
     broken: bool,
+    /// Request/response state — see [`ProtoState`].
+    state: ProtoState,
     /// Host used to connect — stored for cancel request.
     cancel_host: String,
     /// Port used to connect — stored for cancel request.
@@ -498,70 +747,47 @@ pub struct PgConnection {
     cancel_socket_dir: Option<String>,
     /// Monotonically increasing counter for generating unique portal names.
     portal_counter: u32,
+    /// Set when the current request failed because a *cached* prepared
+    /// statement was stale (see [`is_stale_statement_error`]) before any
+    /// part of the request executed; the statement has been evicted and
+    /// the request may be retried once (re-preparing it).
+    stale_statement_retry: bool,
+    /// Server-side statements that left the cache and still have to be
+    /// closed.  The Close messages are sent at the start of the next
+    /// prepare request (never inside a request that may use them) and
+    /// dropped from this list once that request has completed.
+    pending_close: Vec<Arc<str>>,
+    /// Reusable scratch buffer for the declared parameter type OIDs of a
+    /// query (no per-query allocation once warm).
+    oid_buf: Vec<u32>,
+    /// Deadline of the connection handshake, while it is in progress: every
+    /// read and write of the startup/authentication exchange is bounded by
+    /// it instead of the per-operation I/O timeout.
+    handshake_deadline: Option<Instant>,
+    /// Bound on connecting to the server for cancel requests.
+    connect_timeout: Option<Duration>,
 }
 
 impl PgConnection {
-    /// Connect to PostgreSQL (blocking during handshake, then switches to
-    /// non-blocking mode once authentication completes).
+    /// Connect to PostgreSQL.
+    ///
+    /// The whole establishment — resolving the host and trying each of its
+    /// addresses, the optional TLS handshake, startup and authentication —
+    /// is bounded by [`PgConfig::connect_timeout`]; the socket is
+    /// non-blocking throughout.
     pub fn connect(config: &PgConfig) -> PgResult<Self> {
-        let stream = if let Some(ref socket_dir) = config.socket_dir {
-            // Unix domain socket connection
-            #[cfg(unix)]
-            {
-                let socket_path = format!("{}/.s.PGSQL.{}", socket_dir, config.port);
-                let unix_stream = UnixStream::connect(&socket_path).map_err(PgError::Io)?;
-                PgStream::Unix(unix_stream)
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = socket_dir;
-                return Err(PgError::Protocol(
-                    "Unix domain sockets are not supported on this platform".to_string(),
-                ));
-            }
-        } else {
-            let addr = format!("{}:{}", config.host, config.port);
-            let tcp = TcpStream::connect(&addr).map_err(PgError::Io)?;
-            // Disable Nagle's algorithm for lower latency
-            let _ = tcp.set_nodelay(true);
+        Self::connect_bounded(config, config.connect_timeout)
+    }
 
-            // TLS negotiation (when feature enabled)
-            #[cfg(feature = "tls")]
-            {
-                let root_cert = config.ssl_root_cert.as_deref();
-                match config.ssl_mode {
-                    tls::SslMode::Disable => PgStream::Tcp(tcp),
-                    tls::SslMode::Prefer => {
-                        match tls::negotiate(tcp, &config.host, root_cert) {
-                            Ok(tls::TlsNegotiateResult::Tls(tls_stream)) => {
-                                PgStream::Tls(tls_stream)
-                            }
-                            Ok(tls::TlsNegotiateResult::Rejected(tcp)) => PgStream::Tcp(tcp),
-                            Err(_) => {
-                                // TLS negotiation failed — reconnect plain-text
-                                let tcp = TcpStream::connect(&addr).map_err(PgError::Io)?;
-                                let _ = tcp.set_nodelay(true);
-                                PgStream::Tcp(tcp)
-                            }
-                        }
-                    }
-                    tls::SslMode::Require | tls::SslMode::VerifyFull => {
-                        match tls::negotiate(tcp, &config.host, root_cert)? {
-                            tls::TlsNegotiateResult::Tls(tls_stream) => PgStream::Tls(tls_stream),
-                            tls::TlsNegotiateResult::Rejected(_) => {
-                                return Err(PgError::Protocol(format!(
-                                    "Server does not support SSL (sslmode={:?})",
-                                    config.ssl_mode
-                                )));
-                            }
-                        }
-                    }
-                }
-            }
-
-            #[cfg(not(feature = "tls"))]
-            PgStream::Tcp(tcp)
-        };
+    /// [`connect`](Self::connect) with an explicit overall deadline
+    /// (`None` = none) instead of `config.connect_timeout`.
+    pub(crate) fn connect_bounded(
+        config: &PgConfig,
+        connect_timeout: Option<Duration>,
+    ) -> PgResult<Self> {
+        let deadline = connect_timeout.map(|t| Instant::now() + t);
+        let stream = open_stream(config, deadline)?;
+        stream.set_nonblocking(true).map_err(PgError::Io)?;
 
         let mut conn = Self {
             stream,
@@ -576,22 +802,29 @@ impl PgConnection {
             notifications: VecDeque::new(),
             last_affected_rows: 0,
             last_command_tag: String::new(),
-            nonblocking: false,
+            nonblocking: true,
             io_timeout: DEFAULT_IO_TIMEOUT,
             notice_handler: None,
             broken: false,
+            state: ProtoState::Idle,
             cancel_host: config.host.clone(),
             cancel_port: config.port,
             cancel_socket_dir: config.socket_dir.clone(),
             portal_counter: 0,
+            stale_statement_retry: false,
+            pending_close: Vec::new(),
+            oid_buf: Vec::new(),
+            handshake_deadline: deadline,
+            connect_timeout,
         };
 
-        conn.startup(config)?;
-
-        // Switch to non-blocking after successful authentication
-        conn.stream.set_nonblocking(true).map_err(PgError::Io)?;
-        conn.nonblocking = true;
-
+        let res = conn.startup(config);
+        conn.handshake_deadline = None;
+        if res.is_err() {
+            // Never reuse (or say goodbye on) a half-established session.
+            conn.broken = true;
+        }
+        res?;
         Ok(conn)
     }
 
@@ -662,285 +895,429 @@ impl PgConnection {
     }
 
     /// Perform the startup and authentication handshake.
+    ///
+    /// Besides `user` and `database`, the startup message pins the session
+    /// settings the driver depends on: `client_encoding=UTF8` (all text is
+    /// read and written as UTF-8), `DateStyle=ISO` (the text-format
+    /// date/time parsers read ISO output) and `extra_float_digits=3`
+    /// (lossless float text output on servers older than 12).
     fn startup(&mut self, config: &PgConfig) -> PgResult<()> {
         // Build optional startup parameters
-        let mut extra_params: Vec<(&str, &str)> = Vec::new();
+        let mut extra_params: Vec<(&str, &str)> = vec![
+            ("client_encoding", "UTF8"),
+            ("DateStyle", "ISO"),
+            ("extra_float_digits", "3"),
+        ];
         if let Some(ref name) = config.application_name {
             extra_params.push(("application_name", name.as_str()));
         }
 
         // Send StartupMessage
-        self.ensure_write_capacity(512);
+        self.reserve_write(codec::startup_len(
+            &config.user,
+            &config.database,
+            &extra_params,
+        ));
         let n = codec::encode_startup(
             &mut self.write_buf,
             &config.user,
             &config.database,
             &extra_params,
         );
-        self.stream
-            .write_all(&self.write_buf[..n])
-            .map_err(PgError::Io)?;
+        self.flush_write_buf(n)?;
 
-        // Read server response
+        self.authenticate(config)?;
+
+        // After AuthenticationOk: parameter status, backend key data, then
+        // the first ReadyForQuery.
         loop {
-            self.fill_read_buf(None)?;
-
-            while let Some(msg_len) = codec::message_complete(&self.read_buf[..self.read_pos])? {
-                let header = codec::decode_header(&self.read_buf)
-                    .ok_or_else(|| PgError::Protocol("Incomplete message header".to_string()))?;
-                let body = &self.read_buf[5..msg_len];
-
-                match header.tag {
-                    BackendTag::AuthenticationRequest => {
-                        let auth_type = codec::read_i32(&self.read_buf, 5);
-                        match AuthType::from_i32(auth_type) {
-                            Some(AuthType::Ok) => {
-                                // Handled! Keep going to ReadyForQuery
-                            }
-                            Some(AuthType::CleartextPassword) => {
-                                let n = codec::encode_password(
-                                    &mut self.write_buf,
-                                    config.password.as_str(),
-                                );
-                                self.stream
-                                    .write_all(&self.write_buf[..n])
-                                    .map_err(PgError::Io)?;
-                            }
-                            Some(AuthType::SASLInit) => {
-                                // B.3: Use SCRAM-SHA-256-PLUS with channel binding when TLS is active
-                                #[cfg(feature = "tls")]
-                                let (mut scram, mechanism) = if let Some(cb_data) =
-                                    self.stream.tls_server_cert_hash()
-                                {
-                                    (
-                                        ScramClient::new_with_channel_binding(
-                                            &config.user,
-                                            config.password.as_str(),
-                                            cb_data,
-                                        ),
-                                        "SCRAM-SHA-256-PLUS",
-                                    )
-                                } else {
-                                    (
-                                        ScramClient::new(&config.user, config.password.as_str()),
-                                        "SCRAM-SHA-256",
-                                    )
-                                };
-                                #[cfg(not(feature = "tls"))]
-                                let (mut scram, mechanism) = (
-                                    ScramClient::new(&config.user, config.password.as_str()),
-                                    "SCRAM-SHA-256",
-                                );
-
-                                let client_first = scram.client_first_message();
-                                let n = codec::encode_sasl_initial(
-                                    &mut self.write_buf,
-                                    mechanism,
-                                    &client_first,
-                                );
-                                self.stream
-                                    .write_all(&self.write_buf[..n])
-                                    .map_err(PgError::Io)?;
-
-                                self.consume_read(msg_len);
-                                self.wait_for_sasl_continue(&mut scram, config)?;
-                                // After SASL, we might still have messages in the buffer
-                                // so we don't return, we continue the outer loop.
-                                continue;
-                            }
-                            Some(AuthType::MD5Password) => {
-                                // Salt is 4 bytes following the auth_type int32
-                                if body.len() < 8 {
-                                    return Err(PgError::Protocol(
-                                        "MD5Password message too short".to_string(),
-                                    ));
-                                }
-                                let salt: [u8; 4] = [body[4], body[5], body[6], body[7]];
-                                let hash = crate::auth::md5_password_hash(
-                                    &config.user,
-                                    config.password.as_str(),
-                                    &salt,
-                                );
-                                let n = codec::encode_password(&mut self.write_buf, &hash);
-                                self.stream
-                                    .write_all(&self.write_buf[..n])
-                                    .map_err(PgError::Io)?;
-                            }
-                            _ => {
-                                return Err(PgError::Auth(format!(
-                                    "Unsupported auth type: {}",
-                                    auth_type
-                                )));
-                            }
+            let msg_len = self.next_message()?;
+            let tag = BackendTag::from(self.read_buf[0]);
+            match tag {
+                BackendTag::ParameterStatus => {
+                    // Records the parameter (and rejects a non-UTF8
+                    // client_encoding).
+                    self.handle_async_or_skip(tag, msg_len)?;
+                    continue;
+                }
+                BackendTag::BackendKeyData => {
+                    let (pid, key) = codec::parse_backend_key_data(&self.read_buf[5..msg_len])?;
+                    self.process_id = pid;
+                    self.secret_key = key;
+                }
+                BackendTag::ReadyForQuery => {
+                    // Connection is ready!
+                    self.on_ready_for_query(msg_len)?;
+                    return match self.server_param("client_encoding") {
+                        Some(enc) if !enc.eq_ignore_ascii_case("UTF8") => {
+                            Err(PgError::Protocol(format!(
+                                "server uses client_encoding {} although UTF8 was requested",
+                                enc
+                            )))
                         }
+                        _ => Ok(()),
+                    };
+                }
+                BackendTag::ErrorResponse => {
+                    return Err(self.parse_error(&self.read_buf[5..msg_len]));
+                }
+                BackendTag::AuthenticationRequest => {
+                    return Err(PgError::Protocol(
+                        "unexpected authentication request after AuthenticationOk".to_string(),
+                    ));
+                }
+                _ => {
+                    // Skip notices and unknown messages
+                }
+            }
+            self.consume_read(msg_len);
+        }
+    }
+
+    /// Run the authentication exchange up to and including
+    /// AuthenticationOk.
+    ///
+    /// Once a SASL (SCRAM) exchange has started, the server may only
+    /// continue it: AuthenticationOk is accepted only after the
+    /// server-final-message has been received **and** its ServerSignature
+    /// verified, so a server that cannot prove knowledge of the password
+    /// (e.g. an impersonator that skips the final step) is rejected.
+    fn authenticate(&mut self, config: &PgConfig) -> PgResult<()> {
+        let mut scram: Option<ScramClient> = None;
+        loop {
+            let msg_len = self.next_message()?;
+            let tag = BackendTag::from(self.read_buf[0]);
+            match tag {
+                BackendTag::AuthenticationRequest => {}
+                BackendTag::ErrorResponse => {
+                    let mut err = self.parse_error(&self.read_buf[5..msg_len]);
+                    // 28P01 invalid_password after a SCRAM exchange.
+                    if let PgError::Server(ref mut e) = err
+                        && e.code == "28P01"
+                        && scram.is_some()
+                        && let Some(hint) = crate::auth::saslprep_hint(config.password.as_str())
+                    {
+                        e.hint = Some(match e.hint.take() {
+                            Some(h) => format!("{h}; {hint}"),
+                            None => hint.to_string(),
+                        });
                     }
-                    BackendTag::ParameterStatus => {
-                        let (name, consumed) = codec::read_cstring(body, 0);
-                        let (value, _) = codec::read_cstring(body, consumed);
-                        self.server_params
-                            .push((name.to_string(), value.to_string()));
-                    }
-                    BackendTag::BackendKeyData => {
-                        self.process_id = codec::read_i32(body, 0);
-                        self.secret_key = codec::read_i32(body, 4);
-                    }
-                    BackendTag::ReadyForQuery => {
-                        self.tx_status = TransactionStatus::from(body[0]);
+                    return Err(err);
+                }
+                BackendTag::NoticeResponse | BackendTag::NegotiateProtocolVersion => {
+                    self.consume_read(msg_len);
+                    continue;
+                }
+                _ => {
+                    return Err(PgError::Protocol(format!(
+                        "unexpected {:?} message during authentication",
+                        tag
+                    )));
+                }
+            }
+
+            let auth_type = self.auth_request_type(msg_len)?;
+            let auth = AuthType::from_i32(auth_type);
+
+            if let Some(client) = scram.as_mut() {
+                // A SASL exchange is in progress: only its continuation
+                // (and, once verified, AuthenticationOk) is acceptable.
+                match auth {
+                    Some(AuthType::SASLContinue) => {
+                        let client_final = client
+                            .process_server_first(&self.read_buf[9..msg_len])
+                            .map_err(PgError::Auth)?;
                         self.consume_read(msg_len);
-                        return Ok(()); // Connection is ready!
+                        self.reserve_write(codec::sasl_response_len(client_final.len()));
+                        let n = codec::encode_sasl_response(&mut self.write_buf, &client_final);
+                        self.flush_write_buf(n)?;
                     }
-                    BackendTag::ErrorResponse => {
-                        let fields = codec::parse_error_fields(body);
-                        return Err(PgError::from_fields(&fields));
+                    Some(AuthType::SASLFinal) => {
+                        client
+                            .verify_server_final(&self.read_buf[9..msg_len])
+                            .map_err(PgError::Auth)?;
+                        self.consume_read(msg_len);
+                    }
+                    Some(AuthType::Ok) => {
+                        if !client.is_authenticated() {
+                            return Err(PgError::Auth(
+                                "server sent AuthenticationOk before proving knowledge of the \
+                                 password (SCRAM server signature missing or not verified)"
+                                    .to_string(),
+                            ));
+                        }
+                        self.consume_read(msg_len);
+                        return Ok(());
                     }
                     _ => {
-                        // Skip unknown messages
+                        return Err(PgError::Auth(format!(
+                            "unexpected authentication request (type {}) during SASL exchange",
+                            auth_type
+                        )));
                     }
                 }
-                self.consume_read(msg_len);
+                continue;
+            }
+
+            match auth {
+                Some(AuthType::Ok) => {
+                    self.consume_read(msg_len);
+                    return Ok(());
+                }
+                Some(AuthType::CleartextPassword) => {
+                    self.consume_read(msg_len);
+                    self.send_password(config.password.as_str())?;
+                }
+                Some(AuthType::MD5Password) => {
+                    // Salt is 4 bytes following the auth_type int32
+                    if msg_len < 13 {
+                        return Err(PgError::Protocol(
+                            "MD5Password message too short".to_string(),
+                        ));
+                    }
+                    let salt: [u8; 4] = [
+                        self.read_buf[9],
+                        self.read_buf[10],
+                        self.read_buf[11],
+                        self.read_buf[12],
+                    ];
+                    let hash = crate::auth::md5_password_hash(
+                        &config.user,
+                        config.password.as_str(),
+                        &salt,
+                    );
+                    self.consume_read(msg_len);
+                    self.send_password(&hash)?;
+                }
+                Some(AuthType::SASLInit) => {
+                    let offered = crate::auth::parse_sasl_mechanisms(&self.read_buf[9..msg_len])
+                        .map_err(PgError::Protocol)?;
+                    self.consume_read(msg_len);
+
+                    // Channel binding is possible only over TLS.
+                    #[cfg(feature = "tls")]
+                    let cb_data = self.stream.tls_server_cert_hash();
+                    #[cfg(not(feature = "tls"))]
+                    let cb_data: Option<Vec<u8>> = None;
+
+                    let (mechanism, binding) =
+                        crate::auth::select_sasl_mechanism(&offered, cb_data)
+                            .map_err(PgError::Auth)?;
+                    let mut client = ScramClient::with_channel_binding(
+                        &config.user,
+                        config.password.as_str(),
+                        binding,
+                    )
+                    .map_err(PgError::Auth)?;
+
+                    let client_first = client.client_first_message();
+                    self.reserve_write(codec::sasl_initial_len(mechanism, client_first.len()));
+                    let n =
+                        codec::encode_sasl_initial(&mut self.write_buf, mechanism, &client_first);
+                    self.flush_write_buf(n)?;
+                    scram = Some(client);
+                }
+                Some(AuthType::SASLContinue) | Some(AuthType::SASLFinal) => {
+                    return Err(PgError::Protocol(
+                        "SASL continuation received before the SASL exchange started".to_string(),
+                    ));
+                }
+                None => {
+                    return Err(PgError::Auth(format!(
+                        "Unsupported auth type: {}",
+                        auth_type
+                    )));
+                }
             }
         }
     }
 
-    /// Handle SASL Continue/Final exchange.
-    fn wait_for_sasl_continue(
-        &mut self,
-        scram: &mut ScramClient,
-        _config: &PgConfig,
-    ) -> PgResult<()> {
-        loop {
-            self.fill_read_buf(None)?;
-
-            while let Some(msg_len) = codec::message_complete(&self.read_buf[..self.read_pos])? {
-                let header = codec::decode_header(&self.read_buf)
-                    .ok_or_else(|| PgError::Protocol("Incomplete message header".to_string()))?;
-                let body = &self.read_buf[5..msg_len].to_vec();
-
-                match header.tag {
-                    BackendTag::AuthenticationRequest => {
-                        let auth_type = codec::read_i32(&self.read_buf, 5);
-                        match AuthType::from_i32(auth_type) {
-                            Some(AuthType::SASLContinue) => {
-                                let server_first = &body[4..];
-                                let client_final = scram
-                                    .process_server_first(server_first)
-                                    .map_err(PgError::Auth)?;
-
-                                let n =
-                                    codec::encode_sasl_response(&mut self.write_buf, &client_final);
-                                self.stream
-                                    .write_all(&self.write_buf[..n])
-                                    .map_err(PgError::Io)?;
-                            }
-                            Some(AuthType::SASLFinal) => {
-                                let server_final = &body[4..];
-                                scram
-                                    .verify_server_final(server_final)
-                                    .map_err(PgError::Auth)?;
-                            }
-                            Some(AuthType::Ok) => {
-                                self.consume_read(msg_len);
-                                return Ok(());
-                            }
-                            _ => {
-                                return Err(PgError::Auth(
-                                    "Unexpected auth message during SASL".to_string(),
-                                ));
-                            }
-                        }
-                    }
-                    _ => {
-                        // Skip
-                    }
-                }
-                self.consume_read(msg_len);
-            }
+    /// Read the auth sub-type of an AuthenticationRequest message.
+    fn auth_request_type(&self, msg_len: usize) -> PgResult<i32> {
+        if msg_len < 9 {
+            return Err(PgError::Protocol(
+                "AuthenticationRequest message too short".to_string(),
+            ));
         }
+        Ok(codec::read_i32(&self.read_buf, 5))
+    }
+
+    /// Send a PasswordMessage (cleartext or MD5 hash).
+    fn send_password(&mut self, password: &str) -> PgResult<()> {
+        self.reserve_write(codec::password_len(password));
+        let n = codec::encode_password(&mut self.write_buf, password);
+        self.flush_write_buf(n)
     }
 
     // ─── Query Methods ────────────────────────────────────────
 
     /// Execute a simple query (no parameters). Returns all result rows.
     pub fn query_simple(&mut self, sql: &str) -> PgResult<Vec<Row>> {
-        self.ensure_write_capacity(5 + sql.len());
-        let n = codec::encode_query(&mut self.write_buf, sql);
-        self.flush_write_buf(n)?;
+        self.begin_op()?;
+        let res = self.query_simple_inner(sql);
+        self.settle(res)
+    }
+
+    fn query_simple_inner(&mut self, sql: &str) -> PgResult<Vec<Row>> {
+        let n = self.put_query(0, sql)?;
+        self.send_request(n)?;
         self.read_query_results()
     }
 
     /// Execute a parameterized query using the Extended Query Protocol.
     /// Uses implicit statement caching for performance.
+    ///
+    /// If the cached prepared statement for `sql` has become stale on the
+    /// server — its result type changed (e.g. `SELECT *` after
+    /// `ALTER TABLE … ADD COLUMN`, SQLSTATE `0A000`) or it no longer exists
+    /// (e.g. after `DEALLOCATE`, SQLSTATE `26000`) — it is evicted from the
+    /// cache and the query is transparently re-prepared and retried once.
+    /// Inside an explicit transaction block the failed attempt has already
+    /// aborted the transaction, so the error is returned instead; the next
+    /// attempt (after rollback) re-prepares the statement.
     pub fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> PgResult<Vec<Row>> {
-        let stmt = self.stmt_cache.get_or_create(sql);
-
-        // Conservative upper bound for write buffer
-        let estimated = 10 + sql.len() + (params.len() * 256);
-        self.ensure_write_capacity(estimated);
-
-        let mut pos = 0;
-
-        if stmt.is_new {
-            // Parse
-            let n = codec::encode_parse(&mut self.write_buf[pos..], &stmt.name, sql, &[]);
-            pos += n;
-
-            // Describe (to get column info)
-            let n = codec::encode_describe(
-                &mut self.write_buf[pos..],
-                DescribeTarget::Statement,
-                &stmt.name,
-            );
-            pos += n;
+        self.begin_op()?;
+        self.stale_statement_retry = false;
+        let res = self.query_inner(sql, params);
+        let res = self.settle(res);
+        if res.is_err() && self.take_stale_statement_retry() {
+            let res = self.query_inner(sql, params);
+            return self.settle(res);
         }
+        res
+    }
 
-        // Bind — encode parameters with per-parameter format codes
-        let pg_values: Vec<PgValue> = params.iter().map(|p| p.to_sql()).collect();
-        let param_formats: Vec<i16> = pg_values
-            .iter()
-            .map(|v| if v.prefers_binary() { 1_i16 } else { 0_i16 })
-            .collect();
-        let param_values: Vec<Option<Vec<u8>>> = pg_values
-            .iter()
-            .zip(param_formats.iter())
-            .map(|(v, &fmt)| {
-                if fmt == 1 {
-                    v.to_binary_bytes()
-                } else {
-                    v.to_text_bytes()
+    fn query_inner(&mut self, sql: &str, params: &[&dyn ToSql]) -> PgResult<Vec<Row>> {
+        let values = to_values(params);
+        let (stmt, cached) = self.statement_for(sql, params, &values)?;
+
+        // Bind (unnamed portal, per-column result formats) + Execute + Sync
+        let mut pos = self.put_bind(0, "", &stmt, &values)?;
+        pos += self.put_execute(pos, "", 0);
+        pos += self.put_sync(pos);
+
+        self.send_request(pos)?;
+        self.read_extended_results(sql, &stmt, cached)
+    }
+
+    /// The prepared statement for `sql` with the parameter types of
+    /// `params` / `values` (see [`types::param_type_oid`]): taken from the
+    /// cache (`true`) or prepared now (`false`).
+    fn statement_for(
+        &mut self,
+        sql: &str,
+        params: &[&dyn ToSql],
+        values: &[PgValue],
+    ) -> PgResult<(PreparedStatement, bool)> {
+        let mut oids = std::mem::take(&mut self.oid_buf);
+        fill_param_oids(&mut oids, params, values);
+        let res = match self.stmt_cache.lookup(sql, &oids) {
+            Some(stmt) => Ok((stmt, true)),
+            None => self
+                .prepare_statements(&[(sql, &oids)])
+                .map(|mut v| (v.remove(0), false)),
+        };
+        self.oid_buf = oids;
+        res
+    }
+
+    /// Prepare `items` — (SQL, declared parameter type OIDs) — in one round
+    /// trip (Parse + Describe each, then Sync), cache them and return them
+    /// in order.
+    ///
+    /// The statements' result columns are known from Describe before they
+    /// are ever bound, so each column can be requested in the format the
+    /// driver decodes it best (see [`PreparedStatement::new`]).  Statements
+    /// waiting to be closed on the server are closed first in the same
+    /// request.
+    fn prepare_statements(&mut self, items: &[(&str, &[u32])]) -> PgResult<Vec<PreparedStatement>> {
+        let closes = self.pending_close.len();
+        let mut pos = 0;
+        for i in 0..closes {
+            let name = Arc::clone(&self.pending_close[i]);
+            pos += self.put_close(pos, CloseTarget::Statement, &name);
+        }
+        let mut names = Vec::with_capacity(items.len());
+        for &(sql, oids) in items {
+            let name = self.stmt_cache.next_name();
+            pos += self.put_parse(pos, &name, sql, oids)?;
+            pos += self.put_describe_statement(pos, &name);
+            names.push(name);
+        }
+        pos += self.put_sync(pos);
+        self.send_request(pos)?;
+
+        let mut prepared: Vec<PreparedStatement> = Vec::with_capacity(items.len());
+        let mut parsed = 0;
+        loop {
+            let msg_len = self.next_message()?;
+            let tag = BackendTag::from(self.read_buf[0]);
+            match tag {
+                BackendTag::ParseComplete => {
+                    parsed += 1;
+                    self.consume_read(msg_len);
                 }
-            })
-            .collect();
-        let param_refs: Vec<Option<&[u8]>> = param_values.iter().map(|p| p.as_deref()).collect();
-        let n = codec::encode_bind(
-            &mut self.write_buf[pos..],
-            "", // unnamed portal
-            &stmt.name,
-            &param_formats,
-            &param_refs,
-            &[1], // request all results in binary format
-        );
-        pos += n;
-
-        // Execute
-        let n = codec::encode_execute(&mut self.write_buf[pos..], "", 0);
-        pos += n;
-
-        // Sync
-        let n = codec::encode_sync(&mut self.write_buf[pos..]);
-        pos += n;
-
-        self.flush_write_buf(pos)?;
-
-        // Read results
-        let rows = self.read_extended_results(sql, &stmt.name, stmt.is_new, stmt.columns)?;
-        Ok(rows)
+                BackendTag::ParameterDescription | BackendTag::CloseComplete => {
+                    self.consume_read(msg_len);
+                }
+                BackendTag::RowDescription | BackendTag::NoData => {
+                    let i = prepared.len();
+                    if i >= parsed {
+                        return Err(self.protocol_violation(format!(
+                            "unexpected {:?} while preparing statements",
+                            tag
+                        )));
+                    }
+                    let columns = if tag == BackendTag::RowDescription {
+                        codec::parse_row_description(&self.read_buf[5..msg_len])
+                            .map_err(|e| self.protocol_violation_err(e))?
+                    } else {
+                        Vec::new()
+                    };
+                    self.consume_read(msg_len);
+                    prepared.push(PreparedStatement::new(Arc::clone(&names[i]), columns));
+                }
+                BackendTag::ReadyForQuery => {
+                    self.on_ready_for_query(msg_len)?;
+                    if prepared.len() != items.len() {
+                        return Err(self.protocol_violation(format!(
+                            "{} of {} statements described",
+                            prepared.len(),
+                            items.len()
+                        )));
+                    }
+                    self.pending_close.drain(..closes);
+                    for (stmt, &(sql, oids)) in prepared.iter().zip(items) {
+                        self.cache_prepared(sql, oids, stmt);
+                    }
+                    return Ok(prepared);
+                }
+                BackendTag::ErrorResponse => {
+                    let sql = items.get(prepared.len()).map_or("", |it| it.0);
+                    let err = self.parse_error_with_context(&self.read_buf[5..msg_len], sql);
+                    self.consume_read(msg_len);
+                    let _ = self.drain_to_ready();
+                    // Statements described before the failure exist on the
+                    // server: keep them.  One parsed but not described
+                    // must still be closed.
+                    for (stmt, &(sql, oids)) in prepared.iter().zip(items) {
+                        self.cache_prepared(sql, oids, stmt);
+                    }
+                    if parsed > prepared.len() {
+                        self.pending_close.push(Arc::clone(&names[prepared.len()]));
+                    }
+                    return Err(err);
+                }
+                _ => self.handle_async_or_skip(tag, msg_len)?,
+            }
+        }
     }
 
     /// Execute a query expecting exactly one row.
     ///
     /// Returns `Ok(Row)` when exactly one row is returned, `Err(NoRows)` when
     /// zero rows are returned, and `Err(TooManyRows)` when more than one row
-    /// is returned.  Use [`query_opt`] when zero rows are acceptable.
+    /// is returned.  Use [`query_opt`](Self::query_opt) when zero rows are acceptable.
     pub fn query_one(&mut self, sql: &str, params: &[&dyn ToSql]) -> PgResult<Row> {
         let mut rows = self.query(sql, params)?;
         match rows.len() {
@@ -980,8 +1357,33 @@ impl PgConnection {
     }
 
     /// Commit the current transaction.
+    ///
+    /// If the transaction had already failed (a statement inside it raised
+    /// an error that was then ignored), PostgreSQL answers `COMMIT` by
+    /// rolling back — none of the transaction's changes are saved — and
+    /// this returns an error with SQLSTATE `25P02`
+    /// (`in_failed_sql_transaction`) instead of `Ok`.  The connection is
+    /// out of the transaction either way.
     pub fn commit(&mut self) -> PgResult<()> {
         self.query_simple("COMMIT")?;
+        if self.last_command_tag == "ROLLBACK" {
+            return Err(PgError::from_fields(&[
+                (b'S', "ERROR".to_string()),
+                (b'C', "25P02".to_string()),
+                (
+                    b'M',
+                    "COMMIT failed: the transaction had already been aborted by an earlier \
+                     error and was rolled back"
+                        .to_string(),
+                ),
+                (
+                    b'D',
+                    "The server answered COMMIT with ROLLBACK; none of the transaction's \
+                     changes were saved."
+                        .to_string(),
+                ),
+            ]));
+        }
         Ok(())
     }
 
@@ -992,20 +1394,29 @@ impl PgConnection {
     }
 
     /// Create a savepoint.
+    ///
+    /// `name` is sent as a quoted identifier (see [`quote_ident`]): it is
+    /// used verbatim — case-sensitive, any characters except NUL — and can
+    /// never be interpreted as SQL.
     pub fn savepoint(&mut self, name: &str) -> PgResult<()> {
-        self.query_simple(&format!("SAVEPOINT {}", name))?;
+        let sql = format!("SAVEPOINT {}", quote_ident(name)?);
+        self.query_simple(&sql)?;
         Ok(())
     }
 
-    /// Rollback to a savepoint.
+    /// Rollback to a savepoint.  `name` is quoted as in
+    /// [`savepoint`](Self::savepoint).
     pub fn rollback_to(&mut self, name: &str) -> PgResult<()> {
-        self.query_simple(&format!("ROLLBACK TO SAVEPOINT {}", name))?;
+        let sql = format!("ROLLBACK TO SAVEPOINT {}", quote_ident(name)?);
+        self.query_simple(&sql)?;
         Ok(())
     }
 
-    /// Release a savepoint.
+    /// Release a savepoint.  `name` is quoted as in
+    /// [`savepoint`](Self::savepoint).
     pub fn release_savepoint(&mut self, name: &str) -> PgResult<()> {
-        self.query_simple(&format!("RELEASE SAVEPOINT {}", name))?;
+        let sql = format!("RELEASE SAVEPOINT {}", quote_ident(name)?);
+        self.query_simple(&sql)?;
         Ok(())
     }
 
@@ -1050,65 +1461,86 @@ impl PgConnection {
     // ─── COPY Protocol ────────────────────────────────────────
 
     /// Start a COPY FROM STDIN operation.
+    ///
+    /// The returned [`CopyWriter`] must be completed with
+    /// [`finish`](CopyWriter::finish) (or [`fail`](CopyWriter::fail)); if it
+    /// is dropped without either, the COPY is aborted with CopyFail and the
+    /// connection is resynchronised (or marked broken if that fails).
     pub fn copy_in(&mut self, sql: &str) -> PgResult<CopyWriter<'_>> {
-        let n = codec::encode_query(&mut self.write_buf, sql);
-        #[allow(clippy::unnecessary_to_owned)]
-        self.write_all(&self.write_buf[..n].to_vec())?;
-
-        // Read until CopyInResponse
-        loop {
-            self.fill_read_buf(None)?;
-            let Some(msg_len) = codec::message_complete(&self.read_buf[..self.read_pos])? else {
-                continue;
-            };
-            let header = codec::decode_header(&self.read_buf)
-                .ok_or_else(|| PgError::Protocol("Incomplete message header".to_string()))?;
-            match header.tag {
-                BackendTag::CopyInResponse => {
-                    self.consume_read(msg_len);
-                    return Ok(CopyWriter { conn: self });
-                }
-                BackendTag::ErrorResponse => {
-                    let body = &self.read_buf[5..msg_len];
-                    return Err(self.parse_error(body));
-                }
-                _ => {
-                    self.consume_read(msg_len);
-                }
-            }
-        }
+        self.begin_op()?;
+        let res = self.start_copy(sql, ProtoState::CopyIn);
+        self.settle(res)?;
+        Ok(CopyWriter { conn: self })
     }
 
     /// Start a COPY TO STDOUT operation.
     /// Returns a CopyReader that yields data chunks.
+    ///
+    /// If the [`CopyReader`] is dropped before all data has been read, the
+    /// rest of the COPY output is drained (bounded by the I/O timeout) or the
+    /// connection is marked broken.
     pub fn copy_out(&mut self, sql: &str) -> PgResult<CopyReader<'_>> {
-        let n = codec::encode_query(&mut self.write_buf, sql);
-        #[allow(clippy::unnecessary_to_owned)]
-        self.write_all(&self.write_buf[..n].to_vec())?;
+        self.begin_op()?;
+        let res = self.start_copy(sql, ProtoState::CopyOut);
+        self.settle(res)?;
+        Ok(CopyReader {
+            conn: self,
+            done: false,
+        })
+    }
 
-        // Read until CopyOutResponse
+    /// Send `sql` as a simple Query and wait until the server enters the
+    /// expected COPY mode (`ProtoState::CopyIn` or `ProtoState::CopyOut`).
+    fn start_copy(&mut self, sql: &str, want: ProtoState) -> PgResult<()> {
+        let n = self.put_query(0, sql)?;
+        self.send_request(n)?;
+
         loop {
-            self.fill_read_buf(None)?;
-            let Some(msg_len) = codec::message_complete(&self.read_buf[..self.read_pos])? else {
-                continue;
-            };
-            let header = codec::decode_header(&self.read_buf)
-                .ok_or_else(|| PgError::Protocol("Incomplete message header".to_string()))?;
-            match header.tag {
-                BackendTag::CopyOutResponse => {
+            let msg_len = self.next_message()?;
+            let tag = BackendTag::from(self.read_buf[0]);
+            match tag {
+                BackendTag::CopyInResponse | BackendTag::CopyOutResponse => {
+                    codec::parse_copy_response(&self.read_buf[5..msg_len])
+                        .map_err(|e| self.protocol_violation_err(e))?;
                     self.consume_read(msg_len);
-                    return Ok(CopyReader {
-                        conn: self,
-                        done: false,
-                    });
+                    let got = if tag == BackendTag::CopyInResponse {
+                        ProtoState::CopyIn
+                    } else {
+                        ProtoState::CopyOut
+                    };
+                    self.state = got;
+                    if got == want {
+                        return Ok(());
+                    }
+                    // Wrong direction: abort it and resynchronise.
+                    let _ = self.recover();
+                    return Err(PgError::Protocol(format!(
+                        "statement started COPY {} but {} was called",
+                        if got == ProtoState::CopyIn {
+                            "FROM STDIN"
+                        } else {
+                            "TO STDOUT"
+                        },
+                        if want == ProtoState::CopyIn {
+                            "copy_in()"
+                        } else {
+                            "copy_out()"
+                        },
+                    )));
                 }
                 BackendTag::ErrorResponse => {
-                    let body = &self.read_buf[5..msg_len];
-                    return Err(self.parse_error(body));
-                }
-                _ => {
+                    let err = self.parse_error(&self.read_buf[5..msg_len]);
                     self.consume_read(msg_len);
+                    let _ = self.drain_to_ready();
+                    return Err(err);
                 }
+                BackendTag::ReadyForQuery => {
+                    self.on_ready_for_query(msg_len)?;
+                    return Err(PgError::Protocol(
+                        "statement did not start a COPY operation".to_string(),
+                    ));
+                }
+                _ => self.handle_async_or_skip(tag, msg_len)?,
             }
         }
     }
@@ -1116,20 +1548,34 @@ impl PgConnection {
     // ─── LISTEN / NOTIFY ──────────────────────────────────────
 
     /// Subscribe to a notification channel.
+    ///
+    /// `channel` is sent as a quoted identifier (see [`quote_ident`]), so it
+    /// is matched **exactly** — case-sensitive, any characters except NUL —
+    /// just like the channel given to [`notify`](Self::notify) (which uses
+    /// `pg_notify`).  Note that unquoted names in raw SQL are folded to lower
+    /// case: `NOTIFY MyChannel` from SQL reaches `listen("mychannel")`.
     pub fn listen(&mut self, channel: &str) -> PgResult<()> {
-        self.query_simple(&format!("LISTEN {}", channel))?;
+        let sql = format!("LISTEN {}", quote_ident(channel)?);
+        self.query_simple(&sql)?;
         Ok(())
     }
 
     /// Send a notification.
+    ///
+    /// Runs `SELECT pg_notify($1, $2)` with `channel` and `payload` as bound
+    /// parameters, so neither is ever interpreted as SQL.  The channel name
+    /// is used verbatim (case-sensitive), matching [`listen`](Self::listen).
     pub fn notify(&mut self, channel: &str, payload: &str) -> PgResult<()> {
-        self.query_simple(&format!("NOTIFY {}, '{}'", channel, payload))?;
+        self.query("SELECT pg_notify($1, $2)", &[&channel, &payload])?;
         Ok(())
     }
 
-    /// Unsubscribe from a notification channel.
+    /// Unsubscribe from a notification channel.  `channel` is quoted as in
+    /// [`listen`](Self::listen); use [`unlisten_all`](Self::unlisten_all) to
+    /// unsubscribe from every channel.
     pub fn unlisten(&mut self, channel: &str) -> PgResult<()> {
-        self.query_simple(&format!("UNLISTEN {}", channel))?;
+        let sql = format!("UNLISTEN {}", quote_ident(channel)?);
+        self.query_simple(&sql)?;
         Ok(())
     }
 
@@ -1157,36 +1603,51 @@ impl PgConnection {
     /// Poll for a notification (always non-blocking).
     /// Reads from the socket and returns the first notification found,
     /// or None if no notification is immediately available.
+    ///
+    /// While idle the server only sends asynchronous messages; anything
+    /// else is an error that marks the connection broken: an ErrorResponse
+    /// (e.g. the session was terminated by an administrator or an idle
+    /// timeout — returned as the server error), the server closing the
+    /// connection, an I/O error, or an unexpected message type.
     pub fn poll_notification(&mut self) -> PgResult<Option<Notification>> {
         // First check buffer
         if let Some(n) = self.notifications.pop_front() {
             return Ok(Some(n));
         }
+        self.begin_op()?;
 
-        // Try a non-blocking read (socket is already non-blocking)
-        self.ensure_read_space();
-        match self.stream.read(&mut self.read_buf[self.read_pos..]) {
-            Ok(0) => return Err(PgError::ConnectionClosed),
-            Ok(n) => {
-                self.read_pos += n;
-                // Process any complete messages
-                while let Some(msg_len) = codec::message_complete(&self.read_buf[..self.read_pos])?
-                {
-                    let header = codec::decode_header(&self.read_buf).ok_or_else(|| {
-                        PgError::Protocol("Incomplete message header".to_string())
-                    })?;
-                    if header.tag == BackendTag::NotificationResponse {
-                        let body = &self.read_buf[5..msg_len];
-                        let notification = Self::parse_notification(body);
-                        self.notifications.push_back(notification);
-                    }
+        // Try a non-blocking read (socket is already non-blocking).  A
+        // closed socket or I/O error marks the connection broken.
+        match self.try_fill_read_buf() {
+            Ok(_) | Err(PgError::WouldBlock) => {}
+            Err(e) => return Err(e),
+        }
+
+        // Process any complete messages.
+        loop {
+            let msg_len = match codec::message_complete(&self.read_buf[..self.read_pos]) {
+                Ok(Some(n)) => n,
+                Ok(None) => break,
+                Err(e) => return Err(self.protocol_violation_err(e)),
+            };
+            let tag = BackendTag::from(self.read_buf[0]);
+            match tag {
+                BackendTag::ErrorResponse => {
+                    let err = self.parse_error(&self.read_buf[5..msg_len]);
                     self.consume_read(msg_len);
+                    self.broken = true;
+                    return Err(err);
+                }
+                BackendTag::NotificationResponse
+                | BackendTag::NoticeResponse
+                | BackendTag::ParameterStatus => self.handle_async_or_skip(tag, msg_len)?,
+                _ => {
+                    return Err(self.protocol_violation(format!(
+                        "unexpected {:?} message (type 0x{:02x}) while idle",
+                        tag, self.read_buf[0]
+                    )));
                 }
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // No data available
-            }
-            Err(e) => return Err(PgError::Io(e)),
         }
 
         Ok(self.notifications.pop_front())
@@ -1255,11 +1716,29 @@ impl PgConnection {
         self.stmt_cache.clear();
     }
 
-    /// Returns `true` if the connection has been marked as broken due to a
-    /// fatal I/O error.  A broken connection should be discarded (not
-    /// returned to the pool).
+    /// Returns `true` if the connection has been marked as broken: an I/O
+    /// error, a timeout while waiting for the server, a malformed message or
+    /// a failed resynchronisation left the protocol stream in an unknown
+    /// state.  Every further operation on a broken connection fails with
+    /// [`PgError::ConnectionClosed`]; it should be discarded (the pool does
+    /// this automatically).
     pub fn is_broken(&self) -> bool {
         self.broken
+    }
+
+    /// Returns `true` while a request is outstanding — the server's final
+    /// `ReadyForQuery` for it has not been consumed yet (this includes an
+    /// open cursor or an unfinished COPY).  The next operation on such a
+    /// connection first drains the outstanding response (bounded by the I/O
+    /// timeout) or marks the connection broken.
+    pub fn is_in_flight(&self) -> bool {
+        self.state != ProtoState::Idle
+    }
+
+    /// Returns `true` if bytes received from the server are buffered but not
+    /// yet processed.
+    pub fn has_unread_data(&self) -> bool {
+        self.read_pos > 0
     }
 
     /// Reset the connection to a clean state for pool reuse.
@@ -1327,151 +1806,85 @@ impl PgConnection {
         params: &[&dyn ToSql],
         fetch_size: usize,
     ) -> PgResult<Cursor<'_>> {
-        let stmt = self.stmt_cache.get_or_create(sql);
+        self.begin_op()?;
         self.portal_counter = self.portal_counter.wrapping_add(1);
         let portal_name = format!("p{}", self.portal_counter);
-
-        let estimated = 30 + sql.len() + params.len() * 256 + portal_name.len() * 2 + 50;
-        self.ensure_write_capacity(estimated);
-
-        let mut pos = 0;
-        let stmt_name = stmt.name.clone();
-        let is_new = stmt.is_new;
-        let cached_columns = stmt.columns.clone();
-
-        if is_new {
-            let n = codec::encode_parse(&mut self.write_buf[pos..], &stmt_name, sql, &[]);
-            pos += n;
-            let n = codec::encode_describe(
-                &mut self.write_buf[pos..],
-                DescribeTarget::Statement,
-                &stmt_name,
-            );
-            pos += n;
+        self.stale_statement_retry = false;
+        let res = self.open_cursor(sql, params, &portal_name);
+        let mut res = self.settle(res);
+        if res.is_err() && self.take_stale_statement_retry() {
+            let retry = self.open_cursor(sql, params, &portal_name);
+            res = self.settle(retry);
         }
-
-        // Bind to the named portal (not the unnamed "").
-        let pg_values: Vec<PgValue> = params.iter().map(|p| p.to_sql()).collect();
-        let param_formats: Vec<i16> = pg_values
-            .iter()
-            .map(|v| if v.prefers_binary() { 1_i16 } else { 0_i16 })
-            .collect();
-        let param_values: Vec<Option<Vec<u8>>> = pg_values
-            .iter()
-            .zip(param_formats.iter())
-            .map(|(v, &fmt)| {
-                if fmt == 1 {
-                    v.to_binary_bytes()
-                } else {
-                    v.to_text_bytes()
-                }
-            })
-            .collect();
-        let param_refs: Vec<Option<&[u8]>> = param_values.iter().map(|p| p.as_deref()).collect();
-
-        let n = codec::encode_bind(
-            &mut self.write_buf[pos..],
-            &portal_name,
-            &stmt_name,
-            &param_formats,
-            &param_refs,
-            &[1], // request binary-format results
-        );
-        pos += n;
-
-        // Flush (not Sync) — the portal stays alive for subsequent Execute calls.
-        let n = codec::encode_flush(&mut self.write_buf[pos..]);
-        pos += n;
-        self.flush_write_buf(pos)?;
-
-        // Read ParseComplete?, ParameterDescription?, RowDescription/NoData, BindComplete.
-        let columns = self.read_cursor_bind(sql, &stmt_name, is_new, cached_columns)?;
+        let columns = res?;
 
         Ok(Cursor {
             conn: self,
             portal_name,
             fetch_size: fetch_size.max(1),
             exhausted: false,
-            columns: Rc::new(columns),
+            columns,
         })
     }
 
-    /// Internal: read server responses after Bind for a named portal.
-    ///
-    /// Drains ParseComplete?, ParameterDescription?, RowDescription/NoData,
-    /// and returns when BindComplete is received, giving back the column layout.
+    /// Parse?/Describe?/Bind `sql` into the named portal `portal_name`,
+    /// followed by Flush (not Sync) so the portal stays open for subsequent
+    /// Execute calls.  Leaves the connection in `ProtoState::NeedsSync`.
+    fn open_cursor(
+        &mut self,
+        sql: &str,
+        params: &[&dyn ToSql],
+        portal_name: &str,
+    ) -> PgResult<Arc<Vec<codec::ColumnDesc>>> {
+        let values = to_values(params);
+        let (stmt, cached) = self.statement_for(sql, params, &values)?;
+
+        // Bind to the named portal (not the unnamed "").
+        let mut pos = self.put_bind(0, portal_name, &stmt, &values)?;
+        pos += self.put_flush(pos);
+
+        self.state = ProtoState::NeedsSync;
+        self.flush_write_buf(pos)?;
+
+        self.read_cursor_bind(sql, &stmt, cached)?;
+        Ok(Arc::clone(&stmt.columns))
+    }
+
+    /// Internal: wait for the BindComplete of a named portal.
     fn read_cursor_bind(
         &mut self,
         sql: &str,
-        stmt_name: &str,
-        is_new: bool,
-        cached_columns: Option<Vec<codec::ColumnDesc>>,
-    ) -> PgResult<Vec<codec::ColumnDesc>> {
-        let mut columns: Vec<codec::ColumnDesc> = cached_columns.unwrap_or_default();
-
+        stmt: &PreparedStatement,
+        cached: bool,
+    ) -> PgResult<()> {
         loop {
-            if codec::message_complete(&self.read_buf[..self.read_pos])?.is_none() {
-                self.fill_read_buf(None)?;
-            }
-            while let Some(msg_len) = codec::message_complete(&self.read_buf[..self.read_pos])? {
-                let tag = BackendTag::from(self.read_buf[0]);
-                match tag {
-                    BackendTag::ParseComplete | BackendTag::ParameterDescription => {
-                        self.consume_read(msg_len);
-                    }
-                    BackendTag::RowDescription => {
-                        let mut cols = {
-                            let body = &self.read_buf[5..msg_len];
-                            codec::parse_row_description(body)
-                        };
-                        for col in &mut cols {
-                            col.format_code = FormatCode::Binary;
-                        }
-                        if is_new {
-                            let sname = stmt_name.to_string();
-                            if let Some(evicted) =
-                                self.stmt_cache.insert(sql, sname, 0, Some(cols.clone()))
-                            {
-                                self.close_statement_on_server(&evicted.name);
-                            }
-                        }
-                        columns = cols;
-                        self.consume_read(msg_len);
-                    }
-                    BackendTag::NoData => {
-                        if is_new {
-                            let sname = stmt_name.to_string();
-                            if let Some(evicted) = self.stmt_cache.insert(sql, sname, 0, None) {
-                                self.close_statement_on_server(&evicted.name);
-                            }
-                        }
-                        self.consume_read(msg_len);
-                    }
-                    BackendTag::BindComplete => {
-                        self.consume_read(msg_len);
-                        return Ok(columns);
-                    }
-                    BackendTag::ErrorResponse => {
-                        let err = {
-                            let body = &self.read_buf[5..msg_len];
-                            self.parse_error_with_context(body, sql)
-                        };
-                        self.consume_read(msg_len);
-                        // Sent a Flush (not Sync); restore clean protocol state.
-                        let n = codec::encode_sync(&mut self.write_buf);
-                        let _ = self.flush_write_buf(n);
-                        let _ = self.drain_to_ready();
-                        return Err(err);
-                    }
-                    BackendTag::NoticeResponse => {
-                        let body = &self.read_buf[5..msg_len];
-                        self.dispatch_notice(body);
-                        self.consume_read(msg_len);
-                    }
-                    _ => {
-                        self.consume_read(msg_len);
-                    }
+            let msg_len = self.next_message()?;
+            let tag = BackendTag::from(self.read_buf[0]);
+            match tag {
+                BackendTag::BindComplete => {
+                    self.consume_read(msg_len);
+                    return Ok(());
                 }
+                BackendTag::ErrorResponse => {
+                    let err = self.parse_error_with_context(&self.read_buf[5..msg_len], sql);
+                    self.consume_read(msg_len);
+                    // Sent a Flush (not Sync): Sync + drain to restore a clean state.
+                    let _ = self.recover();
+                    // BindComplete ends this function, so any error here
+                    // happened before the portal existed.
+                    if cached && is_stale_statement_error(&err) {
+                        self.invalidate_statement(sql, &stmt.name, true);
+                    }
+                    return Err(err);
+                }
+                BackendTag::ParseComplete
+                | BackendTag::ParameterDescription
+                | BackendTag::RowDescription
+                | BackendTag::NoData => {
+                    return Err(self
+                        .protocol_violation(format!("unexpected {:?} in response to Bind", tag)));
+                }
+                _ => self.handle_async_or_skip(tag, msg_len)?,
             }
         }
     }
@@ -1508,199 +1921,162 @@ impl PgConnection {
         if queries.is_empty() {
             return Ok(Vec::new());
         }
+        self.begin_op()?;
+        self.stale_statement_retry = false;
+        let res = self.pipeline_inner(queries);
+        let res = self.settle(res);
+        // A stale cached statement is evicted wherever it fails; the whole
+        // pipeline is retried only if it was the first query (nothing ran).
+        if res.is_err() && self.take_stale_statement_retry() {
+            let res = self.pipeline_inner(queries);
+            return self.settle(res);
+        }
+        res
+    }
 
-        // Estimate write buffer: header + sql + params per query.
-        let estimated: usize = queries
-            .iter()
-            .map(|(sql, params)| 50 + sql.len() + params.len() * 256)
-            .sum::<usize>()
-            + 10;
-        self.ensure_write_capacity(estimated);
+    fn pipeline_inner(&mut self, queries: &[(&str, &[&dyn ToSql])]) -> PgResult<Vec<Vec<Row>>> {
+        let n = queries.len();
+        let values: Vec<Vec<PgValue>> = queries.iter().map(|(_, p)| to_values(p)).collect();
+
+        // Resolve every statement: cached ones directly, the others are
+        // prepared together in one round trip before the pipeline is sent.
+        let mut stmts: Vec<Option<PreparedStatement>> = Vec::with_capacity(n);
+        let mut was_cached: Vec<bool> = Vec::with_capacity(n);
+        // Distinct (SQL, parameter types) to prepare; `slot[i]` indexes it.
+        let mut to_prepare: Vec<(&str, Box<[u32]>)> = Vec::new();
+        let mut slot: Vec<usize> = Vec::with_capacity(n);
+        let mut oids = std::mem::take(&mut self.oid_buf);
+        for ((sql, params), vals) in queries.iter().zip(&values) {
+            fill_param_oids(&mut oids, params, vals);
+            let stmt = self.stmt_cache.lookup(sql, &oids);
+            was_cached.push(stmt.is_some());
+            if stmt.is_none() {
+                let idx = to_prepare
+                    .iter()
+                    .position(|(s, o)| s == sql && **o == *oids)
+                    .unwrap_or_else(|| {
+                        to_prepare.push((sql, oids.as_slice().into()));
+                        to_prepare.len() - 1
+                    });
+                slot.push(idx);
+            } else {
+                slot.push(usize::MAX);
+            }
+            stmts.push(stmt);
+        }
+        self.oid_buf = oids;
+        if !to_prepare.is_empty() {
+            let items: Vec<(&str, &[u32])> = to_prepare.iter().map(|(s, o)| (*s, &**o)).collect();
+            let prepared = self.prepare_statements(&items)?;
+            for (stmt, &idx) in stmts.iter_mut().zip(&slot) {
+                if stmt.is_none() {
+                    *stmt = Some(prepared[idx].clone());
+                }
+            }
+        }
+        let stmts: Vec<PreparedStatement> = stmts.into_iter().flatten().collect();
 
         let mut pos = 0;
-
-        // Collect (stmt_name, is_new, cached_columns) before encoding anything.
-        let mut stmt_infos: Vec<(String, bool, Option<Vec<codec::ColumnDesc>>)> =
-            Vec::with_capacity(queries.len());
-
-        for (sql, params) in queries {
-            let stmt = self.stmt_cache.get_or_create(sql);
-            let stmt_name = stmt.name.clone();
-            let is_new = stmt.is_new;
-            let cached = stmt.columns.clone();
-
-            if is_new {
-                let n = codec::encode_parse(&mut self.write_buf[pos..], &stmt_name, sql, &[]);
-                pos += n;
-                let n = codec::encode_describe(
-                    &mut self.write_buf[pos..],
-                    DescribeTarget::Statement,
-                    &stmt_name,
-                );
-                pos += n;
-            }
-
-            let pg_values: Vec<PgValue> = params.iter().map(|p| p.to_sql()).collect();
-            let param_formats: Vec<i16> = pg_values
-                .iter()
-                .map(|v| if v.prefers_binary() { 1_i16 } else { 0_i16 })
-                .collect();
-            let param_values: Vec<Option<Vec<u8>>> = pg_values
-                .iter()
-                .zip(param_formats.iter())
-                .map(|(v, &fmt)| {
-                    if fmt == 1 {
-                        v.to_binary_bytes()
-                    } else {
-                        v.to_text_bytes()
-                    }
-                })
-                .collect();
-            let param_refs: Vec<Option<&[u8]>> =
-                param_values.iter().map(|p| p.as_deref()).collect();
-
-            let n = codec::encode_bind(
-                &mut self.write_buf[pos..],
-                "", // unnamed portal — discarded after Execute
-                &stmt_name,
-                &param_formats,
-                &param_refs,
-                &[1], // binary results
-            );
-            pos += n;
-            let n = codec::encode_execute(&mut self.write_buf[pos..], "", 0);
-            pos += n;
-
-            stmt_infos.push((stmt_name, is_new, cached));
+        for (stmt, vals) in stmts.iter().zip(&values) {
+            // Unnamed portal — discarded after Execute.
+            pos += self.put_bind(pos, "", stmt, vals)?;
+            pos += self.put_execute(pos, "", 0);
         }
-
         // Single Sync terminates the whole pipeline.
-        let n = codec::encode_sync(&mut self.write_buf[pos..]);
-        pos += n;
-        self.flush_write_buf(pos)?;
+        pos += self.put_sync(pos);
+        self.send_request(pos)?;
 
         // Read all pipeline results.
-        let mut results: Vec<Vec<Row>> = (0..queries.len()).map(|_| Vec::new()).collect();
+        let mut results: Vec<Vec<Row>> = (0..n).map(|_| Vec::new()).collect();
         let mut query_idx: usize = 0;
-        let mut current_columns: Rc<Vec<codec::ColumnDesc>> = Rc::new(Vec::new());
-        let mut got_row_desc = false;
+        let mut bound = false;
 
         loop {
-            if codec::message_complete(&self.read_buf[..self.read_pos])?.is_none() {
-                self.fill_read_buf(None)?;
+            let msg_len = self.next_message()?;
+            let tag = BackendTag::from(self.read_buf[0]);
+            if (query_idx >= n
+                && matches!(
+                    tag,
+                    BackendTag::BindComplete
+                        | BackendTag::DataRow
+                        | BackendTag::CommandComplete
+                        | BackendTag::EmptyQueryResponse
+                        | BackendTag::CopyInResponse
+                ))
+                || matches!(
+                    tag,
+                    BackendTag::ParseComplete
+                        | BackendTag::ParameterDescription
+                        | BackendTag::RowDescription
+                        | BackendTag::NoData
+                )
+            {
+                return Err(self.protocol_violation(format!(
+                    "unexpected {:?} message in pipeline response",
+                    tag
+                )));
             }
-            while let Some(msg_len) = codec::message_complete(&self.read_buf[..self.read_pos])? {
-                let tag = BackendTag::from(self.read_buf[0]);
-                match tag {
-                    BackendTag::ParseComplete | BackendTag::ParameterDescription => {
-                        self.consume_read(msg_len);
+            match tag {
+                BackendTag::BindComplete => {
+                    bound = true;
+                    self.consume_read(msg_len);
+                }
+                BackendTag::DataRow => {
+                    let row = Row::from_data_row(
+                        Arc::clone(&stmts[query_idx].columns),
+                        &self.read_buf[5..msg_len],
+                    )
+                    .map_err(|e| self.protocol_violation_err(e))?;
+                    results[query_idx].push(row);
+                    self.consume_read(msg_len);
+                }
+                BackendTag::CommandComplete | BackendTag::EmptyQueryResponse => {
+                    if tag == BackendTag::CommandComplete {
+                        self.on_command_complete(msg_len)?;
                     }
-                    BackendTag::RowDescription => {
-                        let mut cols = {
-                            let body = &self.read_buf[5..msg_len];
-                            codec::parse_row_description(body)
-                        };
-                        for col in &mut cols {
-                            col.format_code = FormatCode::Binary;
-                        }
-                        let is_new = stmt_infos[query_idx].1;
-                        if is_new {
-                            let sql = queries[query_idx].0;
-                            let sname = stmt_infos[query_idx].0.clone();
-                            if let Some(evicted) =
-                                self.stmt_cache.insert(sql, sname, 0, Some(cols.clone()))
-                            {
-                                self.close_statement_on_server(&evicted.name);
-                            }
-                            stmt_infos[query_idx].1 = false;
-                        }
-                        current_columns = Rc::new(cols);
-                        got_row_desc = true;
-                        self.consume_read(msg_len);
+                    self.consume_read(msg_len);
+                    query_idx += 1;
+                    bound = false;
+                }
+                BackendTag::ReadyForQuery => {
+                    self.on_ready_for_query(msg_len)?;
+                    return Ok(results);
+                }
+                BackendTag::ErrorResponse => {
+                    let sql = queries.get(query_idx).map_or("", |q| q.0);
+                    let err = self.parse_error_with_context(&self.read_buf[5..msg_len], sql);
+                    self.consume_read(msg_len);
+                    let _ = self.drain_to_ready();
+                    if query_idx < queries.len()
+                        && was_cached[query_idx]
+                        && !bound
+                        && is_stale_statement_error(&err)
+                    {
+                        // Retrying is only safe if nothing in the pipeline
+                        // has executed yet, i.e. the first query failed.
+                        let name = Arc::clone(&stmts[query_idx].name);
+                        self.invalidate_statement(sql, &name, query_idx == 0);
                     }
-                    BackendTag::NoData => {
-                        let is_new = stmt_infos[query_idx].1;
-                        if is_new {
-                            let sql = queries[query_idx].0;
-                            let sname = stmt_infos[query_idx].0.clone();
-                            if let Some(evicted) = self.stmt_cache.insert(sql, sname, 0, None) {
-                                self.close_statement_on_server(&evicted.name);
-                            }
-                            stmt_infos[query_idx].1 = false;
-                        }
-                        self.consume_read(msg_len);
-                    }
-                    BackendTag::BindComplete => {
-                        if !got_row_desc {
-                            // Cached statement — restore columns from the cache snapshot.
-                            if let Some(ref cols) = stmt_infos[query_idx].2 {
-                                current_columns = Rc::new(cols.clone());
-                            }
-                        }
-                        got_row_desc = false;
-                        self.consume_read(msg_len);
-                    }
-                    BackendTag::DataRow => {
-                        let raw_values = {
-                            let body = &self.read_buf[5..msg_len];
-                            codec::parse_data_row(body)
-                        };
-                        if query_idx < results.len() {
-                            results[query_idx]
-                                .push(Row::new(Rc::clone(&current_columns), raw_values));
-                        }
-                        self.consume_read(msg_len);
-                    }
-                    BackendTag::CommandComplete | BackendTag::EmptyQueryResponse => {
-                        if tag == BackendTag::CommandComplete {
-                            let (ctag, affected) = {
-                                let body = &self.read_buf[5..msg_len];
-                                extract_command_complete(body)
-                            };
-                            self.last_command_tag = ctag;
-                            self.last_affected_rows = affected;
-                        }
-                        self.consume_read(msg_len);
-                        query_idx += 1;
-                        current_columns = Rc::new(Vec::new());
-                        got_row_desc = false;
-                    }
-                    BackendTag::ReadyForQuery => {
-                        self.tx_status = TransactionStatus::from(self.read_buf[5]);
-                        self.consume_read(msg_len);
-                        return Ok(results);
-                    }
-                    BackendTag::ErrorResponse => {
-                        let sql = if query_idx < queries.len() {
-                            queries[query_idx].0
-                        } else {
-                            ""
-                        };
-                        let err = {
-                            let body = &self.read_buf[5..msg_len];
-                            self.parse_error_with_context(body, sql)
-                        };
-                        self.consume_read(msg_len);
-                        self.drain_to_ready()?;
-                        return Err(err);
-                    }
-                    BackendTag::NotificationResponse => {
-                        let notification = {
-                            let body = &self.read_buf[5..msg_len];
-                            Self::parse_notification(body)
-                        };
-                        self.notifications.push_back(notification);
-                        self.consume_read(msg_len);
-                    }
-                    BackendTag::NoticeResponse => {
-                        let body = &self.read_buf[5..msg_len];
-                        self.dispatch_notice(body);
-                        self.consume_read(msg_len);
-                    }
-                    _ => {
-                        self.consume_read(msg_len);
+                    return Err(err);
+                }
+                BackendTag::CopyInResponse => {
+                    self.consume_read(msg_len);
+                    if query_idx + 1 == n {
+                        // Only the Sync follows the COPY's Execute, so
+                        // CopyFail + Sync yields exactly one ReadyForQuery.
+                        self.abort_copy_in(true)?;
+                    } else {
+                        // The following pipelined messages abort the COPY
+                        // themselves; how many ReadyForQuery messages follow
+                        // is then ambiguous, so give up on this connection.
+                        self.broken = true;
+                        return Err(PgError::Protocol(
+                            "COPY FROM STDIN is not supported inside pipeline(); use copy_in()"
+                                .to_string(),
+                        ));
                     }
                 }
+                _ => self.handle_async_or_skip(tag, msg_len)?,
             }
         }
     }
@@ -1723,16 +2099,361 @@ impl PgConnection {
             socket_dir: self.cancel_socket_dir.clone(),
             process_id: self.process_id,
             secret_key: self.secret_key,
+            connect_timeout: self.connect_timeout,
         }
     }
 
     // ─── Internal Methods ─────────────────────────────────────
 
+    /// Mark the connection broken because the server sent something the
+    /// protocol does not allow here, and return the error describing it.
+    #[cold]
+    fn protocol_violation(&mut self, msg: String) -> PgError {
+        self.broken = true;
+        PgError::Protocol(msg)
+    }
+
+    /// Mark the connection broken because of the (protocol) error `err`
+    /// raised while decoding a server message, and return it.
+    #[cold]
+    fn protocol_violation_err(&mut self, err: PgError) -> PgError {
+        self.broken = true;
+        err
+    }
+
+    // ─── Protocol state machine ───────────────────────────────
+
+    /// Start of every operation that talks to the server: refuse a broken
+    /// connection, and resynchronise one that a previous operation left in
+    /// flight (bounded by the I/O timeout; marks it broken on failure).
+    #[inline]
+    fn begin_op(&mut self) -> PgResult<()> {
+        if self.broken {
+            return Err(PgError::ConnectionClosed);
+        }
+        if self.state != ProtoState::Idle {
+            self.recover()?;
+        }
+        Ok(())
+    }
+
+    /// End of every operation: if it failed while its request was still in
+    /// flight and the byte stream is intact (e.g. a server or client-side
+    /// error), resynchronise right away so the connection is immediately
+    /// reusable — or marked broken if that is not possible.
+    #[inline]
+    fn settle<T>(&mut self, res: PgResult<T>) -> PgResult<T> {
+        if res.is_err() && self.state != ProtoState::Idle && !self.broken {
+            let _ = self.recover();
+        }
+        res
+    }
+
+    /// Bring the protocol back to `Idle`: finish whatever the server is
+    /// waiting for (Sync for an open portal, CopyFail for COPY IN) and
+    /// consume everything up to the matching ReadyForQuery.  The whole
+    /// recovery is bounded by the I/O timeout; on failure the connection is
+    /// marked broken.
+    fn recover(&mut self) -> PgResult<()> {
+        let res = self.recover_inner();
+        if res.is_err() {
+            self.broken = true;
+        }
+        res
+    }
+
+    fn recover_inner(&mut self) -> PgResult<()> {
+        if self.broken {
+            return Err(PgError::ConnectionClosed);
+        }
+        let deadline = Instant::now() + self.io_timeout;
+        let n = match self.state {
+            ProtoState::Idle => return Ok(()),
+            ProtoState::AwaitingReady | ProtoState::CopyOut => 0,
+            ProtoState::NeedsSync => self.put_sync(0),
+            ProtoState::CopyIn => self.put_copy_fail(0, "COPY aborted by the client"),
+        };
+        self.state = ProtoState::AwaitingReady;
+        if n > 0 {
+            self.flush_write_buf(n)?;
+        }
+        self.drain_to_ready_by(deadline)
+    }
+
+    /// Consume messages up to and including the next ReadyForQuery, bounded
+    /// by the I/O timeout overall.  Marks the connection broken on failure.
+    fn drain_to_ready(&mut self) -> PgResult<()> {
+        let deadline = Instant::now() + self.io_timeout;
+        let res = self.drain_to_ready_by(deadline);
+        if res.is_err() {
+            self.broken = true;
+        }
+        res
+    }
+
+    fn drain_to_ready_by(&mut self, deadline: Instant) -> PgResult<()> {
+        loop {
+            let msg_len = self.next_message_by(Some(deadline))?;
+            let tag = BackendTag::from(self.read_buf[0]);
+            match tag {
+                BackendTag::ReadyForQuery => return self.on_ready_for_query(msg_len),
+                BackendTag::CopyInResponse => {
+                    // Whether a Sync must follow a CopyFail depends on how
+                    // the COPY was started, which is unknown here.
+                    self.broken = true;
+                    return Err(PgError::Protocol(
+                        "unexpected CopyInResponse while resynchronising".to_string(),
+                    ));
+                }
+                _ => self.handle_async_or_skip(tag, msg_len)?,
+            }
+        }
+    }
+
+    /// Process the ReadyForQuery message of `msg_len` bytes at the front of
+    /// `read_buf`: the outstanding request is complete and the connection is
+    /// idle again.  A malformed message marks the connection broken.
+    fn on_ready_for_query(&mut self, msg_len: usize) -> PgResult<()> {
+        let status = codec::parse_ready_for_query(&self.read_buf[5..msg_len])
+            .map_err(|e| self.protocol_violation_err(e))?;
+        self.tx_status = status;
+        self.state = ProtoState::Idle;
+        self.consume_read(msg_len);
+        Ok(())
+    }
+
+    /// Consume a message that is not part of the response being decoded:
+    /// buffer notifications, dispatch notices, track run-time parameter
+    /// changes and skip anything else (e.g. CloseComplete).
+    ///
+    /// Fails — marking the connection broken — on a malformed notification
+    /// or parameter status, and when the server switches `client_encoding`
+    /// away from UTF8 (e.g. `SET client_encoding = 'LATIN1'`): the driver
+    /// reads and writes all text as UTF-8, so continuing would silently
+    /// corrupt data.
+    fn handle_async_or_skip(&mut self, tag: BackendTag, msg_len: usize) -> PgResult<()> {
+        let body = &self.read_buf[5..msg_len];
+        let res = match tag {
+            BackendTag::NotificationResponse => {
+                codec::parse_notification(body).map(|(process_id, channel, payload)| {
+                    self.notifications.push_back(Notification {
+                        process_id,
+                        channel: channel.to_string(),
+                        payload: payload.to_string(),
+                    });
+                })
+            }
+            BackendTag::NoticeResponse => {
+                self.dispatch_notice(body);
+                Ok(())
+            }
+            BackendTag::ParameterStatus => {
+                codec::parse_parameter_status(body).and_then(|(name, value)| {
+                    if name == "client_encoding" && !value.eq_ignore_ascii_case("UTF8") {
+                        return Err(PgError::Protocol(format!(
+                            "server switched client_encoding to {}; chopin-pg requires UTF8",
+                            value
+                        )));
+                    }
+                    match self.server_params.iter_mut().find(|(k, _)| k == name) {
+                        Some(entry) => entry.1 = value.to_string(),
+                        None => self
+                            .server_params
+                            .push((name.to_string(), value.to_string())),
+                    }
+                    Ok(())
+                })
+            }
+            _ => Ok(()),
+        };
+        self.consume_read(msg_len);
+        res.map_err(|e| self.protocol_violation_err(e))
+    }
+
+    /// Abort a COPY FROM STDIN that the server entered for a statement run
+    /// through an API that cannot supply COPY data; the server then answers
+    /// with ErrorResponse + ReadyForQuery.  With the extended protocol the
+    /// request's own Sync was swallowed by COPY mode (the server ignores Sync
+    /// while copying), so a fresh Sync must follow the CopyFail.
+    fn abort_copy_in(&mut self, extended: bool) -> PgResult<()> {
+        let mut n = self.put_copy_fail(0, "COPY FROM STDIN is only supported through copy_in()");
+        if extended {
+            n += self.put_sync(n);
+        }
+        self.state = ProtoState::AwaitingReady;
+        self.flush_write_buf(n)
+    }
+
+    /// Cache a freshly prepared statement; a statement the LRU cache evicts
+    /// is closed on the server with the next prepare request.
+    fn cache_prepared(&mut self, sql: &str, param_oids: &[u32], stmt: &PreparedStatement) {
+        if let Some(evicted) = self
+            .stmt_cache
+            .insert_prepared(sql, param_oids, stmt.clone())
+        {
+            self.pending_close.push(evicted);
+        }
+    }
+
+    /// Record a CommandComplete message of `msg_len` bytes at the front of
+    /// `read_buf` (it is not consumed): the command tag and affected-row
+    /// count.  Commands that drop every prepared statement of the session
+    /// (`DEALLOCATE ALL`, `DISCARD ALL`) also empty the statement cache, so
+    /// no later request tries to use a statement that no longer exists.
+    fn on_command_complete(&mut self, msg_len: usize) -> PgResult<()> {
+        let (tag, rows_affected) = extract_command_complete(&self.read_buf[5..msg_len])
+            .map_err(|e| self.protocol_violation_err(e))?;
+        if tag == "DEALLOCATE ALL" || tag == "DISCARD ALL" {
+            self.stmt_cache.clear();
+            self.pending_close.clear();
+        }
+        self.last_command_tag = tag;
+        self.last_affected_rows = rows_affected;
+        Ok(())
+    }
+
+    /// Evict the cached statement `stmt_name` for `sql` after the server
+    /// rejected it as stale while binding it (see
+    /// [`is_stale_statement_error`]).
+    ///
+    /// The statement is also closed on the server (a no-op if it no longer
+    /// exists) with the next prepare request.  `retryable` records that the
+    /// failed request had not executed anything, so it may be re-run once —
+    /// which [`take_stale_statement_retry`](Self::take_stale_statement_retry)
+    /// only allows outside an explicit transaction block.
+    fn invalidate_statement(&mut self, sql: &str, stmt_name: &Arc<str>, retryable: bool) {
+        if !self.stmt_cache.invalidate(sql, stmt_name) {
+            return;
+        }
+        self.pending_close.push(Arc::clone(stmt_name));
+        self.stale_statement_retry = retryable;
+    }
+
+    /// Whether the request that just failed may be retried after evicting a
+    /// stale cached statement: nothing of it executed, the connection is
+    /// healthy and idle, and it ran outside an explicit transaction block
+    /// (inside one, the error has aborted the transaction).  Consumes the
+    /// flag, so a request is retried at most once.
+    fn take_stale_statement_retry(&mut self) -> bool {
+        std::mem::take(&mut self.stale_statement_retry)
+            && !self.broken
+            && self.state == ProtoState::Idle
+            && self.tx_status == TransactionStatus::Idle
+    }
+
+    // ─── Message encoding helpers ─────────────────────────────
+    //
+    // Each `put_*` encodes one frontend message at `write_buf[pos..]`, first
+    // growing the buffer to the message's exact encoded size, and returns the
+    // number of bytes written.  No input size can make an encoder write past
+    // the end of the buffer.
+
+    #[inline]
+    fn reserve_write(&mut self, needed: usize) {
+        codec::ensure_buf_len(&mut self.write_buf, needed);
+    }
+
+    fn put_query(&mut self, pos: usize, sql: &str) -> PgResult<usize> {
+        let len = codec::query_len(sql);
+        codec::check_frontend_message_len(len)?;
+        self.reserve_write(pos + len);
+        Ok(codec::encode_query(&mut self.write_buf[pos..], sql))
+    }
+
+    /// Parse `sql` as `stmt_name`, declaring the parameter types `param_oids`.
+    fn put_parse(
+        &mut self,
+        pos: usize,
+        stmt_name: &str,
+        sql: &str,
+        param_oids: &[u32],
+    ) -> PgResult<usize> {
+        if param_oids.len() > codec::MAX_BIND_PARAMS {
+            return Err(PgError::Protocol(format!(
+                "too many query parameters: {} (the protocol limit is {})",
+                param_oids.len(),
+                codec::MAX_BIND_PARAMS
+            )));
+        }
+        let len = codec::parse_len(stmt_name, sql, param_oids.len());
+        codec::check_frontend_message_len(len)?;
+        self.reserve_write(pos + len);
+        Ok(codec::encode_parse_oids(
+            &mut self.write_buf[pos..],
+            stmt_name,
+            sql,
+            param_oids,
+        ))
+    }
+
+    fn put_describe_statement(&mut self, pos: usize, stmt_name: &str) -> usize {
+        self.reserve_write(pos + codec::describe_len(stmt_name));
+        codec::encode_describe(
+            &mut self.write_buf[pos..],
+            DescribeTarget::Statement,
+            stmt_name,
+        )
+    }
+
+    /// Bind `values` (each in binary or text format as the value prefers)
+    /// to `stmt`, requesting each result column in the format chosen when
+    /// the statement was prepared.
+    fn put_bind(
+        &mut self,
+        pos: usize,
+        portal: &str,
+        stmt: &PreparedStatement,
+        values: &[PgValue],
+    ) -> PgResult<usize> {
+        codec::encode_bind_values(
+            &mut self.write_buf,
+            pos,
+            portal,
+            &stmt.name,
+            values,
+            &stmt.result_formats,
+        )
+    }
+
+    fn put_execute(&mut self, pos: usize, portal: &str, max_rows: i32) -> usize {
+        self.reserve_write(pos + codec::execute_len(portal));
+        codec::encode_execute(&mut self.write_buf[pos..], portal, max_rows)
+    }
+
+    fn put_close(&mut self, pos: usize, target: CloseTarget, name: &str) -> usize {
+        self.reserve_write(pos + codec::close_len(name));
+        codec::encode_close(&mut self.write_buf[pos..], target, name)
+    }
+
+    fn put_sync(&mut self, pos: usize) -> usize {
+        self.reserve_write(pos + codec::SIMPLE_MESSAGE_LEN);
+        codec::encode_sync(&mut self.write_buf[pos..])
+    }
+
+    fn put_flush(&mut self, pos: usize) -> usize {
+        self.reserve_write(pos + codec::SIMPLE_MESSAGE_LEN);
+        codec::encode_flush(&mut self.write_buf[pos..])
+    }
+
+    fn put_copy_fail(&mut self, pos: usize, reason: &str) -> usize {
+        self.reserve_write(pos + codec::copy_fail_len(reason));
+        codec::encode_copy_fail(&mut self.write_buf[pos..], reason)
+    }
+
+    /// Send the first `n` bytes of `write_buf` as a request that the server
+    /// answers with ReadyForQuery.  The connection is in flight from here
+    /// until that ReadyForQuery is consumed.
+    fn send_request(&mut self, n: usize) -> PgResult<()> {
+        self.state = ProtoState::AwaitingReady;
+        self.flush_write_buf(n)
+    }
+
     // ─── Non-blocking read/write primitives ───────────────────
 
     /// Try to read data into the read buffer without blocking.
     /// Returns `Ok(n)` with bytes read, or `Err(PgError::WouldBlock)` if no
-    /// data is available, or another error on failure.
+    /// data is available, or another error on failure (which marks the
+    /// connection broken).
     pub fn try_fill_read_buf(&mut self) -> PgResult<usize> {
         self.ensure_read_space();
 
@@ -1745,7 +2466,7 @@ impl PgConnection {
                 self.read_pos += n;
                 Ok(n)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Err(PgError::WouldBlock),
+            Err(e) if is_retryable_io(&e) => Err(PgError::WouldBlock),
             Err(e) => {
                 self.broken = true;
                 Err(PgError::Io(e))
@@ -1759,7 +2480,7 @@ impl PgConnection {
     pub fn try_write(&mut self, data: &[u8]) -> PgResult<usize> {
         match self.stream.write(data) {
             Ok(n) => Ok(n),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Err(PgError::WouldBlock),
+            Err(e) if is_retryable_io(&e) => Err(PgError::WouldBlock),
             Err(e) => {
                 self.broken = true;
                 Err(PgError::Io(e))
@@ -1767,83 +2488,30 @@ impl PgConnection {
         }
     }
 
-    /// Wait for the socket to become readable using `poll(2)`.
-    ///
-    /// This is a true OS-level wait — the thread sleeps in the kernel until
-    /// the socket has data or the timeout expires.  No busy-waiting, no
-    /// `thread::sleep`.
-    #[cfg(unix)]
-    fn wait_readable(&self, timeout: Duration) -> PgResult<()> {
-        let fd = self.stream.as_raw_fd();
-        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if ret < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                return Ok(()); // EINTR — caller will retry
-            }
-            return Err(PgError::Io(e));
-        }
-        if ret == 0 {
-            return Err(PgError::Timeout);
-        }
-        if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err(PgError::ConnectionClosed);
-        }
-        Ok(())
-    }
-
-    /// Wait for the socket to become writable using `poll(2)`.
-    #[cfg(unix)]
-    fn wait_writable(&self, timeout: Duration) -> PgResult<()> {
-        let fd = self.stream.as_raw_fd();
-        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if ret < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                return Ok(());
-            }
-            return Err(PgError::Io(e));
-        }
-        if ret == 0 {
-            return Err(PgError::Timeout);
-        }
-        if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err(PgError::ConnectionClosed);
-        }
-        Ok(())
-    }
-
     /// Poll the socket for readability with a timeout.
     ///
     /// Uses the OS `poll(2)` syscall for efficient, zero-waste waiting.
     /// The thread sleeps in the kernel until data arrives or the timeout
     /// expires — no busy-loop, no `thread::sleep`.
+    ///
+    /// A `Timeout` from this public method does not by itself mark the
+    /// connection broken (it may be used to wait for notifications on an
+    /// idle connection); a timeout while a query is waiting for its response
+    /// does.
     pub fn poll_read(&mut self, timeout: Duration) -> PgResult<usize> {
         let start = Instant::now();
         loop {
             match self.try_fill_read_buf() {
                 Ok(n) => return Ok(n),
                 Err(PgError::WouldBlock) => {
-                    let elapsed = start.elapsed();
-                    if elapsed >= timeout {
-                        return Err(PgError::Timeout);
+                    match wait_remaining(&self.stream, false, start, timeout) {
+                        Ok(()) => {}
+                        Err(PgError::Timeout) => return Err(PgError::Timeout),
+                        Err(e) => {
+                            self.broken = true;
+                            return Err(e);
+                        }
                     }
-                    #[cfg(unix)]
-                    self.wait_readable(timeout - elapsed)?;
-                    #[cfg(not(unix))]
-                    std::thread::sleep(Duration::from_micros(50));
                 }
                 Err(e) => return Err(e),
             }
@@ -1851,101 +2519,107 @@ impl PgConnection {
     }
 
     /// Poll the socket for writability with a timeout.
-    /// Writes all of `data` or times out.
+    /// Writes all of `data` or times out.  Any failure marks the connection
+    /// broken, since part of `data` may already have been sent.
     pub fn poll_write(&mut self, data: &[u8], timeout: Duration) -> PgResult<()> {
-        let start = Instant::now();
-        let mut written = 0;
-        while written < data.len() {
-            match self.try_write(&data[written..]) {
-                Ok(n) => written += n,
-                Err(PgError::WouldBlock) => {
-                    let elapsed = start.elapsed();
-                    if elapsed >= timeout {
-                        return Err(PgError::Timeout);
-                    }
-                    #[cfg(unix)]
-                    self.wait_writable(timeout - elapsed)?;
-                    #[cfg(not(unix))]
-                    std::thread::sleep(Duration::from_micros(50));
-                }
-                Err(e) => return Err(e),
-            }
+        let res = write_all_nonblocking(&mut self.stream, data, timeout);
+        if res.is_err() {
+            self.broken = true;
         }
-        Ok(())
+        res
     }
 
-    /// Internal: fill the read buffer, blocking with the connection's
-    /// configured timeout. This is the workhorse used by query methods.
-    fn fill_read_buf(&mut self, min_size: Option<usize>) -> PgResult<()> {
-        if let Some(min) = min_size {
-            self.ensure_read_capacity(min);
-        }
-
-        self.ensure_read_space();
-
-        if self.nonblocking {
-            // Use poll_read with timeout
-            self.poll_read(self.io_timeout)?;
-        } else {
-            // Blocking path (used during startup before we switch to NB)
-            let n = self
-                .stream
-                .read(&mut self.read_buf[self.read_pos..])
-                .map_err(PgError::Io)?;
-            if n == 0 {
-                return Err(PgError::ConnectionClosed);
-            }
-            self.read_pos += n;
-        }
-        Ok(())
-    }
-
-    /// Internal: write all bytes to the socket, respecting non-blocking mode.
-    fn write_all(&mut self, data: &[u8]) -> PgResult<()> {
-        if self.nonblocking {
-            self.poll_write(data, self.io_timeout)
-        } else {
-            self.stream.write_all(data).map_err(PgError::Io)
-        }
-    }
-
-    /// Internal: flush the first `n` bytes of `self.write_buf` to the stream.
+    /// Internal: read more data into `read_buf`, waiting up to `timeout`.
     ///
-    /// This avoids the `.to_vec()` copy that was previously needed to work
-    /// around borrow-checker limitations when `self.write_buf` is the source
-    /// and `self.write_all()` takes `&mut self`.  By inlining the write loop
-    /// here, the compiler can see that `stream` and `write_buf` are disjoint
-    /// fields (split borrow).
-    fn flush_write_buf(&mut self, n: usize) -> PgResult<()> {
-        if self.nonblocking {
-            let timeout = self.io_timeout;
-            let start = Instant::now();
-            let mut written = 0;
-            while written < n {
-                match self.stream.write(&self.write_buf[written..n]) {
-                    Ok(w) => written += w,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        let elapsed = start.elapsed();
-                        if elapsed >= timeout {
-                            return Err(PgError::Timeout);
-                        }
-                        #[cfg(unix)]
-                        self.wait_writable(timeout - elapsed)?;
-                        #[cfg(not(unix))]
-                        std::thread::sleep(Duration::from_micros(50));
+    /// Only used while a response is expected, so *any* failure — including
+    /// a timeout — leaves the stream at an unknown position and marks the
+    /// connection broken.
+    fn fill_read_buf(&mut self, timeout: Duration) -> PgResult<()> {
+        let res = if self.nonblocking {
+            self.poll_read(timeout).map(|_| ())
+        } else {
+            // Blocking path (only after the user called
+            // `set_nonblocking(false)`).
+            self.ensure_read_space();
+            loop {
+                match self.stream.read(&mut self.read_buf[self.read_pos..]) {
+                    Ok(0) => break Err(PgError::ConnectionClosed),
+                    Ok(n) => {
+                        self.read_pos += n;
+                        break Ok(());
                     }
-                    Err(e) => {
-                        self.broken = true;
-                        return Err(PgError::Io(e));
-                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => break Err(PgError::Io(e)),
                 }
             }
-            Ok(())
+        };
+        if res.is_err() {
+            self.broken = true;
+        }
+        res
+    }
+
+    /// Return the length of the complete message at the front of `read_buf`,
+    /// reading from the socket (each read bounded by the I/O timeout, or by
+    /// the handshake deadline while connecting) until one is available.  A
+    /// malformed or oversized message marks the connection broken.
+    #[inline]
+    fn next_message(&mut self) -> PgResult<usize> {
+        self.next_message_by(self.handshake_deadline)
+    }
+
+    /// Like [`next_message`](Self::next_message), but additionally gives up
+    /// (marking the connection broken) once `deadline` has passed.
+    fn next_message_by(&mut self, deadline: Option<Instant>) -> PgResult<usize> {
+        loop {
+            match codec::message_complete(&self.read_buf[..self.read_pos]) {
+                Ok(Some(n)) => return Ok(n),
+                Ok(None) => {
+                    let timeout = match deadline {
+                        None => self.io_timeout,
+                        Some(deadline) => match time_left(deadline) {
+                            Ok(left) => left,
+                            Err(e) => {
+                                self.broken = true;
+                                return Err(e);
+                            }
+                        },
+                    };
+                    self.fill_read_buf(timeout)?;
+                }
+                Err(e) => {
+                    self.broken = true;
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Internal: write the first `n` bytes of `self.write_buf` to the stream,
+    /// bounded by the I/O timeout (or what is left of the handshake
+    /// deadline while connecting).
+    ///
+    /// Any failure (including a timeout after a partial write) leaves the
+    /// server with a partial request and marks the connection broken.
+    fn flush_write_buf(&mut self, n: usize) -> PgResult<()> {
+        let timeout = match self.handshake_deadline {
+            None => Ok(self.io_timeout),
+            Some(deadline) => time_left(deadline),
+        };
+        let res = if self.nonblocking {
+            timeout.and_then(|timeout| {
+                write_all_nonblocking(&mut self.stream, &self.write_buf[..n], timeout)
+            })
         } else {
             self.stream
                 .write_all(&self.write_buf[..n])
+                .and_then(|()| self.stream.flush())
                 .map_err(PgError::Io)
+        };
+        if res.is_err() {
+            self.broken = true;
         }
+        res
     }
 
     /// Ensure there is room in read_buf for at least one read call.
@@ -1962,8 +2636,10 @@ impl PgConnection {
                     return;
                 }
                 let total = 1 + header.length as usize;
-                self.ensure_read_capacity(total - self.read_pos);
-                return;
+                if total > self.read_pos {
+                    self.ensure_read_capacity(total - self.read_pos);
+                    return;
+                }
             }
             self.ensure_read_capacity(8192);
         }
@@ -1981,176 +2657,112 @@ impl PgConnection {
         }
     }
 
-    fn ensure_write_capacity(&mut self, additional: usize) {
-        if additional > self.write_buf.len() {
-            let new_len = additional.max(self.write_buf.len() * 2);
-            self.write_buf.resize(new_len, 0);
-        }
-    }
-
     fn read_query_results(&mut self) -> PgResult<Vec<Row>> {
         let mut rows = Vec::new();
-        let mut columns_rc: Rc<Vec<codec::ColumnDesc>> = Rc::new(Vec::new());
+        let mut columns_rc: Arc<Vec<codec::ColumnDesc>> = Arc::new(Vec::new());
 
         loop {
-            if codec::message_complete(&self.read_buf[..self.read_pos])?.is_none() {
-                self.fill_read_buf(None)?;
-            }
-
-            while let Some(msg_len) = codec::message_complete(&self.read_buf[..self.read_pos])? {
-                let header = codec::decode_header(&self.read_buf)
-                    .ok_or_else(|| PgError::Protocol("Incomplete message header".to_string()))?;
-                let body = &self.read_buf[5..msg_len];
-
-                match header.tag {
-                    BackendTag::RowDescription => {
-                        columns_rc = Rc::new(codec::parse_row_description(body));
-                    }
-                    BackendTag::DataRow => {
-                        let raw_values = codec::parse_data_row(body);
-                        rows.push(Row::new(Rc::clone(&columns_rc), raw_values));
-                    }
-                    BackendTag::CommandComplete => {
-                        let (tag, rows_affected) = extract_command_complete(body);
-                        self.last_command_tag = tag;
-                        self.last_affected_rows = rows_affected;
-                    }
-                    BackendTag::ReadyForQuery => {
-                        self.tx_status = TransactionStatus::from(body[0]);
-                        self.consume_read(msg_len);
-                        return Ok(rows);
-                    }
-                    BackendTag::ErrorResponse => {
-                        let err = self.parse_error(body);
-                        self.consume_read(msg_len);
-                        // Drain to ReadyForQuery
-                        self.drain_to_ready()?;
-                        return Err(err);
-                    }
-                    BackendTag::NotificationResponse => {
-                        let notification = Self::parse_notification(body);
-                        self.notifications.push_back(notification);
-                    }
-                    BackendTag::EmptyQueryResponse => {}
-                    BackendTag::NoticeResponse => {
-                        self.dispatch_notice(body);
-                    }
-                    _ => {}
+            let msg_len = self.next_message()?;
+            let tag = BackendTag::from(self.read_buf[0]);
+            match tag {
+                BackendTag::RowDescription => {
+                    let columns = codec::parse_row_description(&self.read_buf[5..msg_len])
+                        .map_err(|e| self.protocol_violation_err(e))?;
+                    columns_rc = Arc::new(columns);
                 }
-                self.consume_read(msg_len);
+                BackendTag::DataRow => {
+                    let row =
+                        Row::from_data_row(Arc::clone(&columns_rc), &self.read_buf[5..msg_len])
+                            .map_err(|e| self.protocol_violation_err(e))?;
+                    rows.push(row);
+                }
+                BackendTag::CommandComplete => self.on_command_complete(msg_len)?,
+                BackendTag::EmptyQueryResponse => {}
+                BackendTag::ReadyForQuery => {
+                    self.on_ready_for_query(msg_len)?;
+                    return Ok(rows);
+                }
+                BackendTag::ErrorResponse => {
+                    let err = self.parse_error(&self.read_buf[5..msg_len]);
+                    self.consume_read(msg_len);
+                    let _ = self.drain_to_ready();
+                    return Err(err);
+                }
+                BackendTag::CopyInResponse => {
+                    // query_simple cannot supply COPY data: abort the COPY
+                    // so the server answers with an error + ReadyForQuery.
+                    self.consume_read(msg_len);
+                    self.abort_copy_in(false)?;
+                    continue;
+                }
+                _ => {
+                    self.handle_async_or_skip(tag, msg_len)?;
+                    continue;
+                }
             }
+            self.consume_read(msg_len);
         }
     }
 
+    /// Read the response to Bind + Execute + Sync of the prepared statement
+    /// `stmt` (`cached`: taken from the statement cache).
     fn read_extended_results(
         &mut self,
         sql: &str,
-        stmt_name: &str,
-        is_new: bool,
-        cached_columns: Option<Vec<codec::ColumnDesc>>,
+        stmt: &PreparedStatement,
+        cached: bool,
     ) -> PgResult<Vec<Row>> {
         let mut rows = Vec::new();
-        let mut columns_rc: Rc<Vec<codec::ColumnDesc>> = match cached_columns {
-            Some(c) => Rc::new(c),
-            None => Rc::new(Vec::new()),
-        };
+        let mut bound = false;
 
         loop {
-            if codec::message_complete(&self.read_buf[..self.read_pos])?.is_none() {
-                self.fill_read_buf(None)?;
-            }
-
-            while let Some(msg_len) = codec::message_complete(&self.read_buf[..self.read_pos])? {
-                let header = codec::decode_header(&self.read_buf)
-                    .ok_or_else(|| PgError::Protocol("Incomplete message header".to_string()))?;
-                let body = &self.read_buf[5..msg_len];
-
-                match header.tag {
-                    BackendTag::ParseComplete => {}
-                    BackendTag::ParameterDescription => {}
-                    BackendTag::RowDescription => {
-                        let mut columns = codec::parse_row_description(body);
-                        // The driver always requests binary-format results in the
-                        // Bind message (&[1]).  RowDescription from a Describe
-                        // *Statement* always has format_code = Text (0x0) because
-                        // no Bind has occurred yet.  Override every column to
-                        // Binary so DataRow bytes are decoded correctly.
-                        for col in &mut columns {
-                            col.format_code = FormatCode::Binary;
-                        }
-                        if is_new
-                            && let Some(evicted) = self.stmt_cache.insert(
-                                sql,
-                                stmt_name.to_string(),
-                                0,
-                                Some(columns.clone()),
-                            )
-                        {
-                            self.close_statement_on_server(&evicted.name);
-                        }
-                        columns_rc = Rc::new(columns);
-                    }
-                    BackendTag::NoData if is_new => {
-                        if let Some(evicted) =
-                            self.stmt_cache.insert(sql, stmt_name.to_string(), 0, None)
-                        {
-                            self.close_statement_on_server(&evicted.name);
-                        }
-                    }
-                    BackendTag::NoData => {}
-                    BackendTag::BindComplete => {}
-                    BackendTag::DataRow => {
-                        let raw_values = codec::parse_data_row(body);
-                        rows.push(Row::new(Rc::clone(&columns_rc), raw_values));
-                    }
-                    BackendTag::CommandComplete => {
-                        let (tag, rows_affected) = extract_command_complete(body);
-                        self.last_command_tag = tag;
-                        self.last_affected_rows = rows_affected;
-                    }
-                    BackendTag::ReadyForQuery => {
-                        self.tx_status = TransactionStatus::from(body[0]);
-                        self.consume_read(msg_len);
-                        return Ok(rows);
-                    }
-                    BackendTag::ErrorResponse => {
-                        let err = self.parse_error_with_context(body, sql);
-                        self.consume_read(msg_len);
-                        self.drain_to_ready()?;
-                        return Err(err);
-                    }
-                    BackendTag::NotificationResponse => {
-                        let notification = Self::parse_notification(body);
-                        self.notifications.push_back(notification);
-                    }
-                    BackendTag::NoticeResponse => {
-                        self.dispatch_notice(body);
-                    }
-                    _ => {}
+            let msg_len = self.next_message()?;
+            let tag = BackendTag::from(self.read_buf[0]);
+            match tag {
+                BackendTag::BindComplete => bound = true,
+                BackendTag::DataRow => {
+                    let row =
+                        Row::from_data_row(Arc::clone(&stmt.columns), &self.read_buf[5..msg_len])
+                            .map_err(|e| self.protocol_violation_err(e))?;
+                    rows.push(row);
                 }
-                self.consume_read(msg_len);
-            }
-        }
-    }
-
-    fn drain_to_ready(&mut self) -> PgResult<()> {
-        loop {
-            // Only read from the socket when the buffer has no complete message;
-            // data may already be buffered from an earlier fill_read_buf call.
-            if codec::message_complete(&self.read_buf[..self.read_pos])?.is_none() {
-                self.fill_read_buf(None)?;
-            }
-            while let Some(msg_len) = codec::message_complete(&self.read_buf[..self.read_pos])? {
-                let header = codec::decode_header(&self.read_buf)
-                    .ok_or_else(|| PgError::Protocol("Incomplete message header".to_string()))?;
-                if header.tag == BackendTag::ReadyForQuery {
-                    let body = &self.read_buf[5..msg_len];
-                    self.tx_status = TransactionStatus::from(body[0]);
+                BackendTag::CommandComplete => self.on_command_complete(msg_len)?,
+                BackendTag::ReadyForQuery => {
+                    self.on_ready_for_query(msg_len)?;
+                    return Ok(rows);
+                }
+                BackendTag::ErrorResponse => {
+                    let err = self.parse_error_with_context(&self.read_buf[5..msg_len], sql);
                     self.consume_read(msg_len);
-                    return Ok(());
+                    let _ = self.drain_to_ready();
+                    if cached && !bound && is_stale_statement_error(&err) {
+                        // Failed at Bind: nothing executed.
+                        self.invalidate_statement(sql, &stmt.name, true);
+                    }
+                    return Err(err);
                 }
-                self.consume_read(msg_len);
+                BackendTag::CopyInResponse => {
+                    // query() cannot supply COPY data: abort the COPY so the
+                    // server answers with an error + ReadyForQuery.
+                    self.consume_read(msg_len);
+                    self.abort_copy_in(true)?;
+                    continue;
+                }
+                BackendTag::ParseComplete
+                | BackendTag::ParameterDescription
+                | BackendTag::RowDescription
+                | BackendTag::NoData => {
+                    return Err(self.protocol_violation(format!(
+                        "unexpected {:?} in response to Bind/Execute",
+                        tag
+                    )));
+                }
+                _ => {
+                    self.handle_async_or_skip(tag, msg_len)?;
+                    continue;
+                }
             }
+            self.consume_read(msg_len);
         }
     }
 
@@ -2189,56 +2801,162 @@ impl PgConnection {
             handler(severity, code, message);
         }
     }
+}
 
-    /// Send a Close('S') message to deallocate a server-side prepared statement.
-    /// This is fire-and-forget — we don't wait for CloseComplete.
-    fn close_statement_on_server(&mut self, name: &str) {
-        self.ensure_write_capacity(7 + name.len());
-        let n = codec::encode_close(&mut self.write_buf, CloseTarget::Statement, name);
-        let _ = self.flush_write_buf(n);
-    }
+/// Convert query parameters to the values that are bound.
+fn to_values(params: &[&dyn ToSql]) -> Vec<PgValue> {
+    params.iter().map(|p| p.to_sql()).collect()
+}
 
-    // Parse a CommandComplete tag to extract affected row count.
-    // Tags look like: "INSERT 0 5", "UPDATE 3", "DELETE 1", "SELECT 10", etc.
-    // parse_command_complete is now a free function: extract_command_complete()
-
-    /// Parse a NotificationResponse message body.
-    fn parse_notification(body: &[u8]) -> Notification {
-        let process_id = codec::read_i32(body, 0);
-        let (channel, consumed) = codec::read_cstring(body, 4);
-        let (payload, _) = codec::read_cstring(body, 4 + consumed);
-        Notification {
-            process_id,
-            channel: channel.to_string(),
-            payload: payload.to_string(),
-        }
-    }
+/// Fill `oids` (cleared first) with the parameter type OIDs to declare for
+/// `params` / their `values` (see [`types::param_type_oid`]).
+fn fill_param_oids(oids: &mut Vec<u32>, params: &[&dyn ToSql], values: &[PgValue]) {
+    oids.clear();
+    oids.extend(
+        values
+            .iter()
+            .zip(params)
+            .map(|(v, p)| types::param_type_oid(v, p.type_oid())),
+    );
 }
 
 /// Extract the command tag and affected row count from a CommandComplete body.
 /// This is a free function (not a method) to avoid borrow conflicts when
 /// `body` is a slice of the connection's read buffer.
-fn extract_command_complete(body: &[u8]) -> (String, u64) {
-    let (tag, _) = codec::read_cstring(body, 0);
-    let tag_str = tag.to_string();
+fn extract_command_complete(body: &[u8]) -> PgResult<(String, u64)> {
+    let tag = codec::parse_command_complete(body)?;
     let affected_rows = tag
         .rsplit(' ')
         .next()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
-    (tag_str, affected_rows)
+    Ok((tag.to_string(), affected_rows))
+}
+
+/// Errors with which the server rejects a *cached* prepared statement that
+/// has gone stale:
+/// - `0A000` (feature_not_supported) — "cached plan must not change result
+///   type": a table it reads changed shape (e.g. `SELECT *` after
+///   `ALTER TABLE … ADD COLUMN`);
+/// - `26000` (invalid_sql_statement_name) — the statement no longer exists
+///   (e.g. after `DEALLOCATE`).
+///
+/// Only meaningful for an error raised while *binding* a statement taken
+/// from the cache, i.e. before anything executed.
+fn is_stale_statement_error(err: &PgError) -> bool {
+    matches!(err.sql_state(), Some("0A000") | Some("26000"))
+}
+
+/// `WouldBlock` / `Interrupted`: the operation should simply be retried once
+/// the socket is ready.
+#[inline]
+fn is_retryable_io(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+    )
+}
+
+/// Wait until the socket is readable (`write == false`) or writable, for at
+/// most `timeout`.  Uses `poll(2)` — the thread sleeps in the kernel.
+#[cfg(unix)]
+fn wait_socket(stream: &PgStream, write: bool, timeout: Duration) -> PgResult<()> {
+    let events = if write { libc::POLLOUT } else { libc::POLLIN };
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    // Round up so a sub-millisecond remainder does not become a busy poll(0).
+    let timeout_ms = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+    let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if ret < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(()); // EINTR — caller will retry
+        }
+        return Err(PgError::Io(e));
+    }
+    if ret == 0 {
+        return Err(PgError::Timeout);
+    }
+    if pfd.revents & events != 0 {
+        // Ready (possibly together with HUP/ERR): let the read or write
+        // itself report EOF or the error, so buffered data — such as a FATAL
+        // ErrorResponse sent just before the server closed — is not lost.
+        return Ok(());
+    }
+    if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        return Err(PgError::ConnectionClosed);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn wait_socket(_stream: &PgStream, _write: bool, _timeout: Duration) -> PgResult<()> {
+    std::thread::sleep(Duration::from_micros(50));
+    Ok(())
+}
+
+/// Wait for socket readiness with whatever is left of `timeout` since `start`.
+fn wait_remaining(
+    stream: &PgStream,
+    write: bool,
+    start: Instant,
+    timeout: Duration,
+) -> PgResult<()> {
+    let elapsed = start.elapsed();
+    if elapsed >= timeout {
+        return Err(PgError::Timeout);
+    }
+    wait_socket(stream, write, timeout - elapsed)
+}
+
+/// Write all of `data` to a non-blocking stream, waiting for writability as
+/// needed, then flush whatever the stream still buffers internally (TLS
+/// records).  Fails with `Timeout` if this takes longer than `timeout`.
+fn write_all_nonblocking(stream: &mut PgStream, data: &[u8], timeout: Duration) -> PgResult<()> {
+    let start = Instant::now();
+    let mut written = 0;
+    while written < data.len() {
+        match stream.write(&data[written..]) {
+            Ok(0) => {
+                return Err(PgError::Io(std::io::Error::from(
+                    std::io::ErrorKind::WriteZero,
+                )));
+            }
+            Ok(n) => written += n,
+            Err(e) if is_retryable_io(&e) => wait_remaining(stream, true, start, timeout)?,
+            Err(e) => return Err(PgError::Io(e)),
+        }
+    }
+    loop {
+        match stream.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if is_retryable_io(&e) => wait_remaining(stream, true, start, timeout)?,
+            Err(e) => return Err(PgError::Io(e)),
+        }
+    }
 }
 
 impl Drop for PgConnection {
     fn drop(&mut self) {
+        // A broken or busy connection is simply closed: its stream position
+        // is unknown, and a blocking write could hang if the server is not
+        // reading (e.g. after a write timeout).
+        if self.broken || self.state != ProtoState::Idle {
+            return;
+        }
         // Switch to blocking mode so the Terminate message is reliably sent.
         // On a non-blocking socket write_all may fail with WouldBlock,
         // silently leaving the server-side session open.
         if self.nonblocking {
             let _ = self.stream.set_nonblocking(false);
         }
+        self.reserve_write(codec::SIMPLE_MESSAGE_LEN);
         let n = codec::encode_terminate(&mut self.write_buf);
         let _ = self.stream.write_all(&self.write_buf[..n]);
+        let _ = self.stream.flush();
     }
 }
 
@@ -2267,6 +2985,9 @@ pub struct CancelToken {
     process_id: i32,
     /// Backend secret key (from `BackendKeyData`).
     secret_key: i32,
+    /// Bound on connecting to the server (the connection's
+    /// `connect_timeout`).
+    connect_timeout: Option<Duration>,
 }
 
 impl CancelToken {
@@ -2306,11 +3027,12 @@ impl CancelToken {
                 ))
             }
         } else {
-            let addr = format!("{}:{}", self.host, self.port);
-            TcpStream::connect(&addr)
-                .map_err(PgError::Io)?
-                .write_all(&msg)
-                .map_err(PgError::Io)
+            let deadline = self.connect_timeout.map(|t| Instant::now() + t);
+            let mut tcp = connect_tcp(&self.host, self.port, deadline)?;
+            if let Some(deadline) = deadline {
+                let _ = tcp.set_write_timeout(Some(time_left(deadline)?));
+            }
+            tcp.write_all(&msg).map_err(PgError::Io)
         }
     }
 }
@@ -2332,7 +3054,7 @@ pub struct Cursor<'a> {
     /// True once the server has sent `CommandComplete` (no more rows).
     exhausted: bool,
     /// Column layout shared by all fetched rows.
-    columns: Rc<Vec<codec::ColumnDesc>>,
+    columns: Arc<Vec<codec::ColumnDesc>>,
 }
 
 impl<'a> Cursor<'a> {
@@ -2343,83 +3065,67 @@ impl<'a> Cursor<'a> {
         if self.exhausted {
             return Ok(Vec::new());
         }
+        if self.conn.broken {
+            self.exhausted = true;
+            return Err(PgError::ConnectionClosed);
+        }
+        let res = self.fetch_inner();
+        if res.is_err() {
+            self.exhausted = true;
+        }
+        self.conn.settle(res)
+    }
+
+    fn fetch_inner(&mut self) -> PgResult<Vec<Row>> {
+        let conn = &mut *self.conn;
 
         // Encode Execute(portal, fetch_size) + Flush.
-        {
-            let estimated = 22 + self.portal_name.len();
-            self.conn.ensure_write_capacity(estimated);
-            let mut pos = 0;
-            let n = codec::encode_execute(
-                &mut self.conn.write_buf,
-                &self.portal_name,
-                self.fetch_size as i32,
-            );
-            pos += n;
-            let n = codec::encode_flush(&mut self.conn.write_buf[pos..]);
-            pos += n;
-            self.conn.flush_write_buf(pos)?;
-        }
+        let fetch_size = i32::try_from(self.fetch_size).unwrap_or(i32::MAX);
+        let mut pos = conn.put_execute(0, &self.portal_name, fetch_size);
+        pos += conn.put_flush(pos);
+        conn.flush_write_buf(pos)?;
 
         let mut rows = Vec::new();
         loop {
-            if codec::message_complete(&self.conn.read_buf[..self.conn.read_pos])?.is_none() {
-                self.conn.fill_read_buf(None)?;
-            }
-            while let Some(msg_len) =
-                codec::message_complete(&self.conn.read_buf[..self.conn.read_pos])?
-            {
-                let tag = BackendTag::from(self.conn.read_buf[0]);
-                match tag {
-                    BackendTag::DataRow => {
-                        let raw_values = {
-                            let body = &self.conn.read_buf[5..msg_len];
-                            codec::parse_data_row(body)
-                        };
-                        rows.push(Row::new(Rc::clone(&self.columns), raw_values));
-                        self.conn.consume_read(msg_len);
-                    }
-                    BackendTag::PortalSuspended => {
-                        // More rows available; caller may call fetch() again.
-                        self.conn.consume_read(msg_len);
-                        return Ok(rows);
-                    }
-                    BackendTag::CommandComplete => {
-                        let (ctag, affected) = {
-                            let body = &self.conn.read_buf[5..msg_len];
-                            extract_command_complete(body)
-                        };
-                        self.conn.last_command_tag = ctag;
-                        self.conn.last_affected_rows = affected;
-                        self.conn.consume_read(msg_len);
-                        self.exhausted = true;
-                        // Send Sync to finalize the pipeline and receive ReadyForQuery.
-                        let n = codec::encode_sync(&mut self.conn.write_buf);
-                        self.conn.flush_write_buf(n)?;
-                        self.conn.drain_to_ready()?;
-                        return Ok(rows);
-                    }
-                    BackendTag::ErrorResponse => {
-                        let err = {
-                            let body = &self.conn.read_buf[5..msg_len];
-                            self.conn.parse_error_with_context(body, &self.portal_name)
-                        };
-                        self.conn.consume_read(msg_len);
-                        self.exhausted = true;
-                        // Attempt to recover to a clean protocol state.
-                        let n = codec::encode_sync(&mut self.conn.write_buf);
-                        let _ = self.conn.flush_write_buf(n);
-                        let _ = self.conn.drain_to_ready();
-                        return Err(err);
-                    }
-                    BackendTag::NoticeResponse => {
-                        let body = &self.conn.read_buf[5..msg_len];
-                        self.conn.dispatch_notice(body);
-                        self.conn.consume_read(msg_len);
-                    }
-                    _ => {
-                        self.conn.consume_read(msg_len);
-                    }
+            let msg_len = conn.next_message()?;
+            let tag = BackendTag::from(conn.read_buf[0]);
+            match tag {
+                BackendTag::DataRow => {
+                    let row =
+                        Row::from_data_row(Arc::clone(&self.columns), &conn.read_buf[5..msg_len])
+                            .map_err(|e| conn.protocol_violation_err(e))?;
+                    rows.push(row);
+                    conn.consume_read(msg_len);
                 }
+                BackendTag::PortalSuspended => {
+                    // More rows available; caller may call fetch() again.
+                    conn.consume_read(msg_len);
+                    return Ok(rows);
+                }
+                BackendTag::CommandComplete => {
+                    conn.on_command_complete(msg_len)?;
+                    conn.consume_read(msg_len);
+                    self.exhausted = true;
+                    // Send Sync to finalize the pipeline and receive ReadyForQuery.
+                    conn.recover()?;
+                    return Ok(rows);
+                }
+                BackendTag::ErrorResponse => {
+                    let err = conn
+                        .parse_error_with_context(&conn.read_buf[5..msg_len], &self.portal_name);
+                    conn.consume_read(msg_len);
+                    // Sync (unless one was already sent) + drain to restore a
+                    // clean protocol state.
+                    let _ = conn.recover();
+                    return Err(err);
+                }
+                BackendTag::CopyInResponse => {
+                    // Only a Flush follows the Execute, so CopyFail + Sync
+                    // yields an ErrorResponse and exactly one ReadyForQuery.
+                    conn.consume_read(msg_len);
+                    conn.abort_copy_in(true)?;
+                }
+                _ => conn.handle_async_or_skip(tag, msg_len)?,
             }
         }
     }
@@ -2427,21 +3133,24 @@ impl<'a> Cursor<'a> {
 
 impl Drop for Cursor<'_> {
     fn drop(&mut self) {
-        if self.exhausted {
-            return; // Protocol is already in a clean state.
+        if self.exhausted || self.conn.broken {
+            return; // Protocol is already in a clean state (or beyond repair).
         }
-        // The named portal is still open on the server.
-        // Close it and sync to prevent resource leaks.
-        let portal_name = self.portal_name.clone();
-        let estimated = 12 + portal_name.len();
-        self.conn.ensure_write_capacity(estimated);
-        let mut pos = 0;
-        let n = codec::encode_close(&mut self.conn.write_buf, CloseTarget::Portal, &portal_name);
-        pos += n;
-        let n = codec::encode_sync(&mut self.conn.write_buf[pos..]);
-        pos += n;
-        let _ = self.conn.flush_write_buf(pos);
-        let _ = self.conn.drain_to_ready();
+        if self.conn.state != ProtoState::NeedsSync {
+            let _ = self.conn.recover();
+            return;
+        }
+        // The named portal is still open on the server (it would survive the
+        // Sync inside an explicit transaction block).  Close it and sync to
+        // prevent resource leaks.
+        let conn = &mut *self.conn;
+        let mut pos = conn.put_close(0, CloseTarget::Portal, &self.portal_name);
+        pos += conn.put_sync(pos);
+        conn.state = ProtoState::AwaitingReady;
+        if conn.flush_write_buf(pos).is_ok() {
+            // drain_to_ready() marks the connection broken on failure.
+            let _ = conn.drain_to_ready();
+        }
     }
 }
 
@@ -2592,6 +3301,12 @@ impl<'a> Drop for Transaction<'a> {
 // ─── COPY Writer ──────────────────────────────────────────────
 
 /// COPY writer for streaming data into PostgreSQL via COPY FROM STDIN.
+///
+/// Complete the operation with [`finish`](CopyWriter::finish) or abort it
+/// with [`fail`](CopyWriter::fail).  If the writer is dropped without either
+/// (e.g. an early `?` return), the COPY is aborted with CopyFail and the
+/// connection is resynchronised, bounded by the I/O timeout; if that is not
+/// possible the connection is marked broken.
 pub struct CopyWriter<'a> {
     conn: &'a mut PgConnection,
 }
@@ -2599,9 +3314,20 @@ pub struct CopyWriter<'a> {
 impl<'a> CopyWriter<'a> {
     /// Write a chunk of COPY data.
     pub fn write_data(&mut self, data: &[u8]) -> PgResult<()> {
-        self.conn.ensure_write_capacity(5 + data.len());
-        let n = codec::encode_copy_data(&mut self.conn.write_buf, data);
-        self.conn.flush_write_buf(n)
+        let conn = &mut *self.conn;
+        if conn.broken {
+            return Err(PgError::ConnectionClosed);
+        }
+        if conn.state != ProtoState::CopyIn {
+            return Err(PgError::Protocol(
+                "COPY FROM STDIN is no longer in progress".to_string(),
+            ));
+        }
+        let len = codec::copy_data_len(data.len());
+        codec::check_frontend_message_len(len)?;
+        conn.reserve_write(len);
+        let n = codec::encode_copy_data(&mut conn.write_buf, data);
+        conn.flush_write_buf(n)
     }
 
     /// Abort the COPY operation with an error message.
@@ -2610,35 +3336,19 @@ impl<'a> CopyWriter<'a> {
     /// with an ErrorResponse and then ReadyForQuery. The connection
     /// remains usable after this call.
     pub fn fail(self, reason: &str) -> PgResult<()> {
-        self.conn.ensure_write_capacity(6 + reason.len());
-        let n = codec::encode_copy_fail(&mut self.conn.write_buf, reason);
-        self.conn.flush_write_buf(n)?;
-
-        // Drain to ReadyForQuery (server sends ErrorResponse first)
-        loop {
-            self.conn.fill_read_buf(None)?;
-            while let Some(msg_len) =
-                codec::message_complete(&self.conn.read_buf[..self.conn.read_pos])?
-            {
-                let header = codec::decode_header(&self.conn.read_buf)
-                    .ok_or_else(|| PgError::Protocol("Incomplete message header".to_string()))?;
-                match header.tag {
-                    BackendTag::ErrorResponse => {
-                        // Expected — server acknowledges the CopyFail
-                        self.conn.consume_read(msg_len);
-                    }
-                    BackendTag::ReadyForQuery => {
-                        let body = &self.conn.read_buf[5..msg_len];
-                        self.conn.tx_status = TransactionStatus::from(body[0]);
-                        self.conn.consume_read(msg_len);
-                        return Ok(());
-                    }
-                    _ => {
-                        self.conn.consume_read(msg_len);
-                    }
-                }
-            }
+        let conn = &mut *self.conn;
+        if conn.broken {
+            return Err(PgError::ConnectionClosed);
         }
+        if conn.state != ProtoState::CopyIn {
+            return conn.recover();
+        }
+        let n = conn.put_copy_fail(0, reason);
+        conn.state = ProtoState::AwaitingReady;
+        conn.flush_write_buf(n)?;
+        // Drain to ReadyForQuery (the server sends the expected
+        // ErrorResponse acknowledging the CopyFail first).
+        conn.drain_to_ready()
     }
 
     /// Write a text row (tab-separated values with newline).
@@ -2648,39 +3358,62 @@ impl<'a> CopyWriter<'a> {
     }
 
     /// Finish the COPY operation successfully.
+    ///
+    /// Returns the number of rows copied.  If the server rejects the data
+    /// (e.g. a constraint violation), its error is returned after the
+    /// connection has been brought back to a clean state.
     pub fn finish(self) -> PgResult<u64> {
-        let n = codec::encode_copy_done(&mut self.conn.write_buf);
-        self.conn.flush_write_buf(n)?;
+        let conn = &mut *self.conn;
+        if conn.broken {
+            return Err(PgError::ConnectionClosed);
+        }
+        let res = Self::finish_inner(conn);
+        conn.settle(res)
+    }
 
-        // Drain to ReadyForQuery
+    fn finish_inner(conn: &mut PgConnection) -> PgResult<u64> {
+        if conn.state != ProtoState::CopyIn {
+            return Err(PgError::Protocol(
+                "COPY FROM STDIN is no longer in progress".to_string(),
+            ));
+        }
+        conn.reserve_write(codec::SIMPLE_MESSAGE_LEN);
+        let n = codec::encode_copy_done(&mut conn.write_buf);
+        conn.state = ProtoState::AwaitingReady;
+        conn.flush_write_buf(n)?;
+
+        // Read CommandComplete + ReadyForQuery (or ErrorResponse + RFQ).
         loop {
-            self.conn.fill_read_buf(None)?;
-            while let Some(msg_len) =
-                codec::message_complete(&self.conn.read_buf[..self.conn.read_pos])?
-            {
-                let header = codec::decode_header(&self.conn.read_buf)
-                    .ok_or_else(|| PgError::Protocol("Incomplete message header".to_string()))?;
-                let body = &self.conn.read_buf[5..msg_len];
-                match header.tag {
-                    BackendTag::CommandComplete => {
-                        let (tag, rows_affected) = extract_command_complete(body);
-                        self.conn.last_command_tag = tag;
-                        self.conn.last_affected_rows = rows_affected;
-                    }
-                    BackendTag::ReadyForQuery => {
-                        self.conn.tx_status = TransactionStatus::from(body[0]);
-                        self.conn.consume_read(msg_len);
-                        return Ok(self.conn.last_affected_rows);
-                    }
-                    BackendTag::ErrorResponse => {
-                        let err = self.conn.parse_error(body);
-                        self.conn.consume_read(msg_len);
-                        return Err(err);
-                    }
-                    _ => {}
+            let msg_len = conn.next_message()?;
+            let tag = BackendTag::from(conn.read_buf[0]);
+            match tag {
+                BackendTag::CommandComplete => {
+                    conn.on_command_complete(msg_len)?;
+                    conn.consume_read(msg_len);
                 }
-                self.conn.consume_read(msg_len);
+                BackendTag::ReadyForQuery => {
+                    conn.on_ready_for_query(msg_len)?;
+                    return Ok(conn.last_affected_rows);
+                }
+                BackendTag::ErrorResponse => {
+                    let err = conn.parse_error(&conn.read_buf[5..msg_len]);
+                    conn.consume_read(msg_len);
+                    let _ = conn.drain_to_ready();
+                    return Err(err);
+                }
+                _ => conn.handle_async_or_skip(tag, msg_len)?,
             }
+        }
+    }
+}
+
+impl Drop for CopyWriter<'_> {
+    fn drop(&mut self) {
+        // Dropped without finish()/fail(): abort the COPY (CopyFail) and
+        // drain to ReadyForQuery; recover() marks the connection broken if
+        // that fails.
+        if self.conn.state == ProtoState::CopyIn && !self.conn.broken {
+            let _ = self.conn.recover();
         }
     }
 }
@@ -2688,6 +3421,10 @@ impl<'a> CopyWriter<'a> {
 // ─── COPY Reader ──────────────────────────────────────────────
 
 /// COPY reader for receiving data from PostgreSQL via COPY TO STDOUT.
+///
+/// If the reader is dropped before the COPY has completed, the remaining
+/// output is drained (bounded by the I/O timeout); if that is not possible
+/// the connection is marked broken.
 pub struct CopyReader<'a> {
     conn: &'a mut PgConnection,
     done: bool,
@@ -2700,56 +3437,52 @@ impl<'a> CopyReader<'a> {
         if self.done {
             return Ok(None);
         }
+        if self.conn.broken {
+            self.done = true;
+            return Err(PgError::ConnectionClosed);
+        }
+        let res = Self::read_data_inner(self.conn);
+        if !matches!(res, Ok(Some(_))) {
+            self.done = true;
+        }
+        self.conn.settle(res)
+    }
 
+    fn read_data_inner(conn: &mut PgConnection) -> PgResult<Option<Vec<u8>>> {
         loop {
-            // Only refill the buffer when it doesn't already hold a complete
-            // message.  If a previous fill read the entire COPY response in
-            // one TCP segment, the CopyData / CopyDone / ReadyForQuery bytes
-            // are already in `read_buf` and we must not block waiting for
-            // more socket data before processing them.
-            if codec::message_complete(&self.conn.read_buf[..self.conn.read_pos])?.is_none() {
-                self.conn.fill_read_buf(None)?;
-            }
-
-            while let Some(msg_len) =
-                codec::message_complete(&self.conn.read_buf[..self.conn.read_pos])?
-            {
-                let header = codec::decode_header(&self.conn.read_buf)
-                    .ok_or_else(|| PgError::Protocol("Incomplete message header".to_string()))?;
-                let body = &self.conn.read_buf[5..msg_len];
-
-                match header.tag {
-                    BackendTag::CopyData => {
-                        let data = body.to_vec();
-                        self.conn.consume_read(msg_len);
-                        return Ok(Some(data));
-                    }
-                    BackendTag::CopyDone => {
-                        self.conn.consume_read(msg_len);
-                        // Continue to receive CommandComplete + ReadyForQuery
-                    }
-                    BackendTag::CommandComplete => {
-                        let (tag, rows_affected) = extract_command_complete(body);
-                        self.conn.last_command_tag = tag;
-                        self.conn.last_affected_rows = rows_affected;
-                        self.conn.consume_read(msg_len);
-                    }
-                    BackendTag::ReadyForQuery => {
-                        self.conn.tx_status = TransactionStatus::from(body[0]);
-                        self.conn.consume_read(msg_len);
-                        self.done = true;
-                        return Ok(None);
-                    }
-                    BackendTag::ErrorResponse => {
-                        let err = self.conn.parse_error(body);
-                        self.conn.consume_read(msg_len);
-                        self.done = true;
-                        return Err(err);
-                    }
-                    _ => {
-                        self.conn.consume_read(msg_len);
-                    }
+            // next_message() only reads from the socket when the buffer does
+            // not already hold a complete message, so CopyData / CopyDone /
+            // ReadyForQuery bytes received in one segment are processed
+            // without blocking.
+            let msg_len = conn.next_message()?;
+            let tag = BackendTag::from(conn.read_buf[0]);
+            match tag {
+                BackendTag::CopyData => {
+                    let data = conn.read_buf[5..msg_len].to_vec();
+                    conn.consume_read(msg_len);
+                    return Ok(Some(data));
                 }
+                BackendTag::CopyDone => {
+                    conn.consume_read(msg_len);
+                    // Continue to receive CommandComplete + ReadyForQuery
+                    conn.state = ProtoState::AwaitingReady;
+                }
+                BackendTag::CommandComplete => {
+                    conn.on_command_complete(msg_len)?;
+                    conn.consume_read(msg_len);
+                }
+                BackendTag::ReadyForQuery => {
+                    conn.on_ready_for_query(msg_len)?;
+                    return Ok(None);
+                }
+                BackendTag::ErrorResponse => {
+                    let err = conn.parse_error(&conn.read_buf[5..msg_len]);
+                    conn.consume_read(msg_len);
+                    // The server follows the error with ReadyForQuery.
+                    let _ = conn.drain_to_ready();
+                    return Err(err);
+                }
+                _ => conn.handle_async_or_skip(tag, msg_len)?,
             }
         }
     }
@@ -2766,6 +3499,17 @@ impl<'a> CopyReader<'a> {
     /// Check if the COPY operation is complete.
     pub fn is_done(&self) -> bool {
         self.done
+    }
+}
+
+impl Drop for CopyReader<'_> {
+    fn drop(&mut self) {
+        // Dropped before the end of the COPY output: drain the rest (bounded
+        // by the I/O timeout); recover() marks the connection broken if that
+        // fails.
+        if self.conn.state != ProtoState::Idle && !self.conn.broken {
+            let _ = self.conn.recover();
+        }
     }
 }
 
@@ -2915,6 +3659,24 @@ mod tests {
         let _ = cfg; // result can be Ok or Err, but must not panic
     }
 
+    // ─── quote_ident ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_quote_ident() {
+        assert_eq!(quote_ident("chan").unwrap(), "\"chan\"");
+        assert_eq!(quote_ident("MixedCase").unwrap(), "\"MixedCase\"");
+        assert_eq!(quote_ident("a\"b").unwrap(), "\"a\"\"b\"");
+        assert_eq!(quote_ident("\"").unwrap(), "\"\"\"\"");
+        assert_eq!(
+            quote_ident("x; DROP TABLE t; --").unwrap(),
+            "\"x; DROP TABLE t; --\""
+        );
+        assert_eq!(quote_ident("o'brien").unwrap(), "\"o'brien\"");
+        assert_eq!(quote_ident("ünï").unwrap(), "\"ünï\"");
+        assert!(quote_ident("").is_err());
+        assert!(quote_ident("a\0b").is_err());
+    }
+
     // ─── Notification struct ──────────────────────────────────────────────────
 
     #[test]
@@ -2955,5 +3717,336 @@ mod tests {
             "Debug must include process_id: {}",
             s
         );
+    }
+
+    // ─── from_url: decoding, sslmode, connect_timeout ────────────────────────
+
+    #[test]
+    fn test_from_url_percent_decodes_utf8() {
+        let cfg = PgConfig::from_url("postgres://us%C3%A9r:p%C3%A9ss@h/d%C3%A9b").unwrap();
+        assert_eq!(cfg.user, "usér");
+        assert_eq!(cfg.password, "péss");
+        assert_eq!(cfg.database, "déb");
+        let cfg = PgConfig::from_url("postgres://usér:pässwörd@h/日本").unwrap();
+        assert_eq!(cfg.user, "usér");
+        assert_eq!(cfg.password, "pässwörd");
+        assert_eq!(cfg.database, "日本");
+        let cfg = PgConfig::from_url("postgres://u:p%40ss%3A%%zz@h/d").unwrap();
+        assert_eq!(cfg.password, "p@ss:%%zz");
+        let err = PgConfig::from_url("postgres://u:s3cr%FFt@h/d").unwrap_err();
+        assert!(!err.to_string().contains("s3cr"), "{}", err);
+        let cfg = PgConfig::from_url("postgres://u:p@/d?host=%2Ftmp%2Fpg").unwrap();
+        assert_eq!(cfg.socket_dir.as_deref(), Some("/tmp/pg"));
+    }
+
+    #[test]
+    fn test_from_url_connect_timeout() {
+        let cfg = PgConfig::from_url("postgres://u:p@h/d").unwrap();
+        assert_eq!(cfg.connect_timeout, Some(DEFAULT_CONNECT_TIMEOUT));
+        let cfg = PgConfig::from_url("postgres://u:p@h/d?connect_timeout=3").unwrap();
+        assert_eq!(cfg.connect_timeout, Some(Duration::from_secs(3)));
+        let cfg = PgConfig::from_url("postgres://u:p@h/d?connect_timeout=0").unwrap();
+        assert_eq!(cfg.connect_timeout, None);
+        assert!(PgConfig::from_url("postgres://u:p@h/d?connect_timeout=soon").is_err());
+    }
+
+    #[test]
+    fn test_from_url_sslmode_values() {
+        for mode in ["disable", "allow", "prefer"] {
+            let url = format!("postgres://u:p@h/d?sslmode={}", mode);
+            assert!(PgConfig::from_url(&url).is_ok(), "{}", mode);
+        }
+        for bad in ["requir", "true", ""] {
+            let url = format!("postgres://u:p@h/d?sslmode={}", bad);
+            assert!(PgConfig::from_url(&url).is_err(), "{:?}", bad);
+        }
+        for strict in ["require", "verify-ca", "verify-full"] {
+            let url = format!("postgres://u:p@h/d?sslmode={}", strict);
+            // Without TLS support these must fail instead of silently
+            // connecting in plaintext.
+            #[cfg(not(feature = "tls"))]
+            assert!(PgConfig::from_url(&url).is_err(), "{}", strict);
+            #[cfg(feature = "tls")]
+            assert_ne!(
+                PgConfig::from_url(&url).unwrap().ssl_mode,
+                tls::SslMode::Prefer,
+                "{}",
+                strict
+            );
+        }
+    }
+
+    // ─── Fake server: hostile / stalled responses ────────────────────────────
+
+    use std::net::TcpListener;
+
+    fn msg(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut m = vec![tag];
+        m.extend_from_slice(&(body.len() as i32 + 4).to_be_bytes());
+        m.extend_from_slice(body);
+        m
+    }
+
+    /// Read one untagged startup-phase message, answering SSLRequest with 'N'.
+    fn read_startup(s: &mut TcpStream) -> std::io::Result<()> {
+        loop {
+            let mut len = [0u8; 4];
+            s.read_exact(&mut len)?;
+            let mut rest = vec![0u8; (u32::from_be_bytes(len) as usize).saturating_sub(4)];
+            s.read_exact(&mut rest)?;
+            if rest.len() == 4 && rest[..] == 80877103u32.to_be_bytes() {
+                s.write_all(b"N")?;
+                continue;
+            }
+            return Ok(());
+        }
+    }
+
+    /// A one-connection fake server: completes startup (unless `stall`),
+    /// then answers the first frontend message with `reply` and keeps the
+    /// socket open until the client goes away.
+    fn fake_server(stall: bool, reply: Vec<u8>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else {
+                return;
+            };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            if read_startup(&mut s).is_err() {
+                return;
+            }
+            if !stall {
+                let mut out = msg(b'R', &0i32.to_be_bytes());
+                out.extend(msg(b'S', b"client_encoding\0UTF8\0"));
+                out.extend(msg(b'K', &[0, 0, 0, 1, 0, 0, 0, 2]));
+                out.extend(msg(b'Z', b"I"));
+                let _ = s.write_all(&out);
+                if reply.is_empty() {
+                    // Push asynchronous data while idle.
+                    let _ = s.write_all(&reply);
+                } else {
+                    let mut head = [0u8; 5];
+                    if s.read_exact(&mut head).is_ok() {
+                        let n = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+                        let mut rest = vec![0u8; n.saturating_sub(4)];
+                        let _ = s.read_exact(&mut rest);
+                        let _ = s.write_all(&reply);
+                    }
+                }
+            }
+            let mut sink = [0u8; 256];
+            while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
+        });
+        port
+    }
+
+    fn fake_config(port: u16) -> PgConfig {
+        PgConfig::new("127.0.0.1", port, "u", "p", "d")
+    }
+
+    /// Run `sql` through query_simple against a server answering `reply`;
+    /// it must fail (not panic) and leave the connection broken.
+    fn assert_rejected(reply: Vec<u8>) {
+        let port = fake_server(false, reply);
+        let mut conn = PgConnection::connect(&fake_config(port)).unwrap();
+        conn.set_io_timeout(Duration::from_secs(2));
+        assert!(conn.query_simple("SELECT 1").is_err());
+        assert!(conn.is_broken());
+        assert!(matches!(
+            conn.query_simple("SELECT 1"),
+            Err(PgError::ConnectionClosed)
+        ));
+    }
+
+    fn row_desc_int4() -> Vec<u8> {
+        let mut b = 1i16.to_be_bytes().to_vec();
+        b.extend_from_slice(b"n\0");
+        b.extend_from_slice(&[0; 6]);
+        b.extend_from_slice(&23u32.to_be_bytes());
+        b.extend_from_slice(&4i16.to_be_bytes());
+        b.extend_from_slice(&(-1i32).to_be_bytes());
+        b.extend_from_slice(&0i16.to_be_bytes());
+        msg(b'T', &b)
+    }
+
+    #[test]
+    fn test_hostile_data_row_count_minus_one() {
+        let mut reply = row_desc_int4();
+        reply.extend(msg(b'D', &(-1i16).to_be_bytes()));
+        assert_rejected(reply);
+    }
+
+    #[test]
+    fn test_hostile_data_row_length_past_end() {
+        let mut body = 1i16.to_be_bytes().to_vec();
+        body.extend_from_slice(&1000i32.to_be_bytes());
+        body.extend_from_slice(b"42");
+        let mut reply = row_desc_int4();
+        reply.extend(msg(b'D', &body));
+        assert_rejected(reply);
+    }
+
+    #[test]
+    fn test_hostile_data_row_fewer_values_than_columns() {
+        let mut reply = row_desc_int4();
+        reply.extend(msg(b'D', &0i16.to_be_bytes()));
+        assert_rejected(reply);
+    }
+
+    #[test]
+    fn test_hostile_row_description_and_empty_bodies() {
+        assert_rejected(msg(b'T', &(-1i16).to_be_bytes()));
+        assert_rejected(msg(b'T', &i16::MAX.to_be_bytes()));
+        assert_rejected(msg(b'D', &[]));
+        assert_rejected(msg(b'Z', &[]));
+        assert_rejected(msg(b'Z', b"?"));
+        assert_rejected(msg(b'C', b"SELECT 1"));
+        assert_rejected(msg(b'A', &[0, 0, 0, 1, b'c']));
+        assert_rejected(msg(b'S', b"client_encoding\0LATIN1\0"));
+        // Length field below 4.
+        assert_rejected(vec![b'D', 0, 0, 0, 2]);
+    }
+
+    #[test]
+    fn test_poll_notification_rejects_unexpected_messages() {
+        // A message that may not arrive while idle, pushed right after
+        // startup.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_startup(&mut s).unwrap();
+            let mut out = msg(b'R', &0i32.to_be_bytes());
+            out.extend(msg(b'Z', b"I"));
+            out.extend(msg(b'A', &[0, 0, 0, 7, b'c', 0, b'p', 0]));
+            out.extend(msg(b'D', &0i16.to_be_bytes()));
+            s.write_all(&out).unwrap();
+            let mut sink = [0u8; 64];
+            while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
+        });
+        let mut conn = PgConnection::connect(&fake_config(port)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got = Vec::new();
+        let err = loop {
+            match conn.poll_notification() {
+                Ok(Some(n)) => got.push(n),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Ok(None) => panic!("no error reported"),
+                Err(e) => break e,
+            }
+        };
+        assert!(matches!(err, PgError::Protocol(_)), "{:?}", err);
+        assert!(conn.is_broken());
+        // The notification that arrived before the bad message is kept.
+        got.extend(conn.drain_notifications());
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].payload, "p");
+    }
+
+    #[test]
+    fn test_poll_notification_reports_closed_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_startup(&mut s).unwrap();
+            let mut out = msg(b'R', &0i32.to_be_bytes());
+            out.extend(msg(b'Z', b"I"));
+            s.write_all(&out).unwrap();
+            // Close immediately.
+        });
+        let mut conn = PgConnection::connect(&fake_config(port)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match conn.poll_notification() {
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Ok(other) => panic!("unexpected {:?}", other),
+                Err(_) => break,
+            }
+        }
+        assert!(conn.is_broken());
+    }
+
+    #[test]
+    fn test_connect_handshake_is_bounded_by_connect_timeout() {
+        // The server accepts the TCP connection but never answers.
+        let port = fake_server(true, Vec::new());
+        let cfg = fake_config(port).with_connect_timeout(Some(Duration::from_millis(300)));
+        let start = Instant::now();
+        let err = PgConnection::connect(&cfg).map(|_| ()).unwrap_err();
+        assert!(matches!(err, PgError::Timeout), "{:?}", err);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_connect_tries_every_resolved_address() {
+        // "localhost" may resolve to ::1 first; a server listening only on
+        // 127.0.0.1 must still be reached.
+        let port = fake_server(false, msg(b'Z', b"I"));
+        let cfg = PgConfig::new("localhost", port, "u", "p", "d");
+        let conn = PgConnection::connect(&cfg);
+        assert!(conn.is_ok(), "{:?}", conn.err());
+    }
+
+    #[test]
+    fn test_connect_to_ipv6_literal_host() {
+        // `host:port` formatting used to turn "::1" into the unparsable
+        // "::1:5432"; the address is now resolved from (host, port).
+        let Ok(listener) = TcpListener::bind("[::1]:0") else {
+            return; // no IPv6 loopback on this machine
+        };
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_startup(&mut s).unwrap();
+            let mut out = msg(b'R', &0i32.to_be_bytes());
+            out.extend(msg(b'Z', b"I"));
+            s.write_all(&out).unwrap();
+            let mut sink = [0u8; 64];
+            while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
+        });
+        let cfg = PgConfig::from_url(&format!("postgres://u:p@[::1]:{}/d", port)).unwrap();
+        assert_eq!(cfg.host, "::1");
+        let conn = PgConnection::connect(&cfg);
+        assert!(conn.is_ok(), "{:?}", conn.err());
+    }
+
+    #[test]
+    fn test_startup_requests_utf8_and_iso_dates() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut startup;
+            loop {
+                let mut len = [0u8; 4];
+                s.read_exact(&mut len).unwrap();
+                startup = vec![0u8; u32::from_be_bytes(len) as usize - 4];
+                s.read_exact(&mut startup).unwrap();
+                if startup[..] == 80877103u32.to_be_bytes() {
+                    s.write_all(b"N").unwrap();
+                    continue;
+                }
+                break;
+            }
+            let mut out = msg(b'R', &0i32.to_be_bytes());
+            out.extend(msg(b'Z', b"I"));
+            s.write_all(&out).unwrap();
+            startup
+        });
+        let _conn = PgConnection::connect(&fake_config(port)).unwrap();
+        let startup = handle.join().unwrap();
+        let text = String::from_utf8_lossy(&startup);
+        assert!(text.contains("client_encoding\0UTF8\0"), "{:?}", text);
+        assert!(text.contains("DateStyle\0ISO\0"), "{:?}", text);
     }
 }

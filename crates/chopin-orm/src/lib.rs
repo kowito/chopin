@@ -6,28 +6,25 @@
 //! ## Quick Start
 //!
 //! ```rust,ignore
-//! use chopin_orm::{Model, QueryBuilder, OrmResult};
-//! use serde::{Deserialize, Serialize};
+//! use chopin_orm::{Model, OrmResult, Validate};
+//! use chopin_orm::builder::{ColumnTrait, Order};
 //!
-//! #[derive(Debug, Serialize, Deserialize, Model)]
+//! #[derive(Debug, Model)]
 //! #[model(table_name = "users")]
 //! struct User {
 //!     #[model(primary_key)]
 //!     id: i32,
 //!     name: String,
-//!     email: String,
+//!     active: bool,
 //! }
-//!
-//! fn get_user(pool: &mut chopin_orm::PgPool, id: i32) -> OrmResult<User> {
-//!     User::find(pool, id)
-//! }
+//! impl Validate for User {}
 //!
 //! fn list_active(pool: &mut chopin_orm::PgPool) -> OrmResult<Vec<User>> {
-//!     User::query()
-//!         .filter(chopin_orm::Condition::new("active = {}", vec![true.to_param()]))
-//!         .order_by("name", true)
+//!     User::find()
+//!         .filter(UserColumn::active.eq(true))
+//!         .order_by_col(UserColumn::name, Order::Asc)
 //!         .limit(20)
-//!         .fetch_all(pool)
+//!         .all(pool)
 //! }
 //! ```
 //!
@@ -35,12 +32,97 @@
 //!
 //! | Type | Purpose |
 //! |---|---|
-//! | [`Model`] derive macro | Code-generate `find`, `insert`, `update`, `delete`, `query()` |
-//! | [`QueryBuilder`] | Chainable `SELECT` builder with `.filter()`, `.order_by()`, `.limit()` |
-//! | [`Condition`] / [`Expr`] | Type-safe `WHERE` clause fragments |
+//! | [`Model`] derive macro | Code-generate CRUD, a `<Model>Column` enum and `find()` |
+//! | [`QueryBuilder`] | Chainable `SELECT` builder with `.filter()`, `.order_by_col()`, `.limit()` |
+//! | [`Condition`] / [`builder::Expr`] | Type-safe `WHERE` clause fragments |
 //! | [`ActiveModel`] | Change-tracking wrapper — only persists modified columns |
 //! | [`MigrationManager`] | Run and rollback schema migrations |
 //! | [`MockExecutor`] | In-memory stub for unit tests (no database required) |
+//!
+//! ## Identifier quoting
+//!
+//! Every table and column name the ORM generates is double-quoted (see
+//! [`quote_ident`]), so reserved words (`order`, `user`, `group`, …) and raw
+//! identifiers (`r#type` → column `type`) work. Quoted names are
+//! case-sensitive in PostgreSQL: a `#[model(table_name = "Users")]` refers to
+//! a table literally named `Users`, not `users`.
+//!
+//! ## Derive attributes
+//!
+//! Struct level: `#[model(table_name = "...")]`,
+//! `#[model(has_many(Target, fk = "column"))]`.
+//! Field level: `#[model(primary_key)]`, `#[model(generated)]` /
+//! `#[model(generated = false)]`, `#[model(sql_type = "...")]`,
+//! `#[model(belongs_to(Parent))]`. Unknown attributes and Rust types without
+//! a known SQL mapping are compile errors:
+//!
+//! ```compile_fail
+//! use chopin_orm::Model;
+//! #[derive(Model)]
+//! #[model(foo = "x", table_name = "people")] // error: unknown `model` attribute `foo`
+//! struct Person { id: i32 }
+//! impl chopin_orm::Validate for Person {}
+//! ```
+//!
+//! ```compile_fail
+//! use chopin_orm::Model;
+//! #[derive(Model)]
+//! struct Person {
+//!     #[model(primary_key, generatd)] // error: unknown field attribute (typo)
+//!     id: i32,
+//! }
+//! impl chopin_orm::Validate for Person {}
+//! ```
+//!
+//! ```compile_fail
+//! use chopin_orm::Model;
+//! struct Uuid([u8; 16]);
+//! #[derive(Model)]
+//! struct Person {
+//!     id: i32,
+//!     token: Uuid, // error: no SQL type for `Uuid`; add #[model(sql_type = "...")]
+//! }
+//! impl chopin_orm::Validate for Person {}
+//! ```
+//!
+//! ```compile_fail
+//! use chopin_orm::Model;
+//! #[derive(Model)]
+//! struct Person {
+//!     #[model(primary_key, generated = "no")] // error: expected a boolean
+//!     id: i32,
+//! }
+//! impl chopin_orm::Validate for Person {}
+//! ```
+//!
+//! ```compile_fail
+//! use chopin_orm::Model;
+//! #[derive(Model)]
+//! #[model(has_many(fk = "author_id"))] // error: missing target model
+//! struct Author { id: i32 }
+//! impl chopin_orm::Validate for Author {}
+//! ```
+//!
+//! The same declarations with valid attributes compile:
+//!
+//! ```
+//! use chopin_orm::Model;
+//! struct Uuid([u8; 16]);
+//! #[derive(Model)]
+//! #[model(table_name = "people")]
+//! struct Person {
+//!     #[model(primary_key, generated = false)]
+//!     id: i32,
+//!     #[model(sql_type = "TEXT")]
+//!     token: String,
+//!     score: f32,
+//!     small: i16,
+//!     blob: Vec<u8>,
+//! }
+//! impl chopin_orm::Validate for Person {}
+//! assert_eq!(<Person as chopin_orm::Model>::table_name(), "people");
+//! assert!(<Person as chopin_orm::Model>::generated_columns().is_empty());
+//! ```
 
 pub use chopin_orm_macro::Model;
 pub use chopin_pg::{
@@ -49,7 +131,7 @@ pub use chopin_pg::{
 };
 
 pub mod builder;
-pub use builder::{Condition, QueryBuilder};
+pub use builder::{Condition, Order, Page, Paginator, QueryBuilder};
 pub mod error;
 pub use error::{OrmError, OrmResult};
 pub mod active_model;
@@ -58,10 +140,14 @@ pub mod migrations;
 pub use migrations::{Index, Migration, MigrationManager, MigrationStatus};
 pub mod mock;
 pub use mock::MockExecutor;
+mod sql;
+pub use sql::{escape_like, quote_ident, quote_qualified, quote_table};
 
 /// A trait for types that can execute SQL queries and return results.
 ///
-/// Implemented by `PgPool`, `PgConnection`, and `Transaction`.
+/// Implemented by `PgPool`, `PgConnection`, `Transaction`, `LoggedExecutor`,
+/// `MockExecutor`, and `&mut E` for any executor `E` (so a
+/// `&mut dyn Executor` can be passed where `impl Executor` is expected).
 pub trait Executor {
     /// Executes a command (e.g., INSERT, UPDATE, DELETE) and returns the number of affected rows.
     fn execute(&mut self, query: &str, params: &[&dyn chopin_pg::types::ToSql]) -> OrmResult<u64>;
@@ -72,6 +158,54 @@ pub trait Executor {
         query: &str,
         params: &[&dyn chopin_pg::types::ToSql],
     ) -> OrmResult<Vec<Row>>;
+
+    /// Runs `f` with an executor bound to a **single database session**.
+    ///
+    /// Statements that depend on session state — `BEGIN`/`COMMIT`, session
+    /// advisory locks, `SET` — must all run on one connection. For a
+    /// connection or transaction that is the executor itself (the default);
+    /// [`PgPool`] checks out one connection for the whole call, whereas its
+    /// plain `execute`/`query` may use a different connection every time.
+    fn with_session(
+        &mut self,
+        f: &mut dyn FnMut(&mut dyn Executor) -> OrmResult<()>,
+    ) -> OrmResult<()> {
+        let mut this = self;
+        f(&mut this)
+    }
+
+    /// Whether this executor is currently inside a transaction block.
+    ///
+    /// Used to nest work with `SAVEPOINT`s instead of `BEGIN`. Defaults to
+    /// `false`.
+    fn in_transaction(&self) -> bool {
+        false
+    }
+}
+
+impl<E: Executor + ?Sized> Executor for &mut E {
+    fn execute(&mut self, query: &str, params: &[&dyn chopin_pg::types::ToSql]) -> OrmResult<u64> {
+        (**self).execute(query, params)
+    }
+
+    fn query(
+        &mut self,
+        query: &str,
+        params: &[&dyn chopin_pg::types::ToSql],
+    ) -> OrmResult<Vec<Row>> {
+        (**self).query(query, params)
+    }
+
+    fn with_session(
+        &mut self,
+        f: &mut dyn FnMut(&mut dyn Executor) -> OrmResult<()>,
+    ) -> OrmResult<()> {
+        (**self).with_session(f)
+    }
+
+    fn in_transaction(&self) -> bool {
+        (**self).in_transaction()
+    }
 }
 
 impl Executor for PgPool {
@@ -92,6 +226,15 @@ impl Executor for PgPool {
             .query(query, params)
             .map_err(OrmError::from)
     }
+
+    fn with_session(
+        &mut self,
+        f: &mut dyn FnMut(&mut dyn Executor) -> OrmResult<()>,
+    ) -> OrmResult<()> {
+        let mut conn = self.get().map_err(OrmError::from)?;
+        let conn: &mut PgConnection = &mut conn;
+        f(conn)
+    }
 }
 
 impl Executor for PgConnection {
@@ -105,6 +248,10 @@ impl Executor for PgConnection {
         params: &[&dyn chopin_pg::types::ToSql],
     ) -> OrmResult<Vec<Row>> {
         chopin_pg::connection::PgConnection::query(self, query, params).map_err(OrmError::from)
+    }
+
+    fn in_transaction(&self) -> bool {
+        chopin_pg::connection::PgConnection::in_transaction(self)
     }
 }
 
@@ -167,6 +314,10 @@ impl<'a> Executor for Transaction<'a> {
     ) -> OrmResult<Vec<Row>> {
         self.conn.query(query, params).map_err(OrmError::from)
     }
+
+    fn in_transaction(&self) -> bool {
+        true
+    }
 }
 
 pub trait Validate {
@@ -180,11 +331,105 @@ pub trait Validate {
     }
 }
 
+// ─── SQL generation helpers ──────────────────────────────────────────────────
+
+/// `"a", "b", "c"`
+pub(crate) fn quoted_list(cols: &[&str]) -> String {
+    cols.iter()
+        .map(|c| quote_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// ` RETURNING "a", "b"` or an empty string.
+fn returning_clause(cols: &[&str]) -> String {
+    if cols.is_empty() {
+        String::new()
+    } else {
+        format!(" RETURNING {}", quoted_list(cols))
+    }
+}
+
+/// `INSERT INTO "t" ("a", "b") VALUES ($1, $2)` (or `DEFAULT VALUES` when
+/// every column is generated by the database).
+fn insert_prefix(table: &str, cols: &[&str]) -> String {
+    if cols.is_empty() {
+        return format!("INSERT INTO {} DEFAULT VALUES", quote_table(table));
+    }
+    let bindings: Vec<String> = (1..=cols.len()).map(|i| format!("${}", i)).collect();
+    format!(
+        "INSERT INTO {} ({}) VALUES ({})",
+        quote_table(table),
+        quoted_list(cols),
+        bindings.join(", ")
+    )
+}
+
+/// Debug-only check that generated SQL references exactly its parameters.
+pub(crate) fn debug_check_placeholders(query: &str, n_params: usize) {
+    if cfg!(debug_assertions)
+        && let Err(e) = sql::verify_placeholders(query, n_params)
+    {
+        panic!("chopin-orm generated an invalid statement: {}", e);
+    }
+}
+
+/// Runs an INSERT/UPSERT and, when the model has generated columns, writes
+/// the `RETURNING` values back into it.
+fn execute_and_write_back<M: Model>(
+    model: &mut M,
+    executor: &mut impl Executor,
+    query: &str,
+    values: &[PgValue],
+    gen_cols: &[&str],
+) -> OrmResult<()> {
+    debug_check_placeholders(query, values.len());
+    let params: Vec<&dyn chopin_pg::types::ToSql> = values.iter().map(|v| v as _).collect();
+    if gen_cols.is_empty() {
+        executor.execute(query, &params)?;
+    } else {
+        let rows = executor.query(query, &params)?;
+        if let Some(row) = rows.first() {
+            let mut returned = Vec::with_capacity(gen_cols.len());
+            for i in 0..gen_cols.len() {
+                returned.push(row.get(i)?);
+            }
+            model.set_generated_values(returned)?;
+        }
+    }
+    Ok(())
+}
+
+/// A generated key column holding `0` or `NULL` has not been assigned by the
+/// database yet.
+fn is_unassigned_key(value: &PgValue) -> bool {
+    matches!(
+        value,
+        PgValue::Null | PgValue::Int2(0) | PgValue::Int4(0) | PgValue::Int8(0)
+    )
+}
+
+/// `"a" = $1 AND "b" = $2`, numbering from `first`.
+pub(crate) fn pk_where(pk_cols: &[&str], first: usize) -> String {
+    pk_cols
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("{} = ${}", quote_ident(c), first + i))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
 pub trait Model: FromRow + Validate + Sized + Send + Sync {
+    /// The table name, unquoted (a `.` separates an optional schema).
     fn table_name() -> &'static str;
+    /// Primary key column names, unquoted.
     fn primary_key_columns() -> &'static [&'static str];
+    /// Columns whose values the database generates (omitted from `INSERT`
+    /// and read back with `RETURNING`), unquoted.
     fn generated_columns() -> &'static [&'static str];
+    /// All column names in field order, unquoted.
     fn columns() -> &'static [&'static str];
+    /// The comma-separated, quoted select list (e.g. `"id", "name"`).
     fn select_clause() -> &'static str;
 
     fn primary_key_values(&self) -> Vec<PgValue>;
@@ -194,7 +439,8 @@ pub trait Model: FromRow + Validate + Sized + Send + Sync {
     /// Generate the CREATE TABLE statement for this model
     fn create_table_stmt() -> String;
 
-    /// Returns the literal raw SQL column definitions (name, type) for auto-migrations
+    /// Returns the column definitions `(unquoted name, SQL type and
+    /// constraints)` used by [`Model::sync_schema`].
     fn column_definitions() -> Vec<(&'static str, &'static str)>;
 
     /// Returns the list of indexes to natively enforce during migrations
@@ -213,16 +459,34 @@ pub trait Model: FromRow + Validate + Sized + Send + Sync {
         QueryBuilder::new()
     }
 
-    /// Automatically diffs and migrates the table schema based on structural column metadata
+    /// Creates the table if needed, adds missing columns and creates the
+    /// declared [`Model::indexes`].
+    ///
+    /// Column names are compared case-sensitively against
+    /// `information_schema.columns` of the table's schema (the current
+    /// schema unless `table_name` is schema-qualified).
     fn sync_schema(executor: &mut impl Executor) -> OrmResult<()> {
         Self::create_table(executor)?;
 
-        // check existing columns
-        let db_cols_query =
-            "SELECT column_name FROM information_schema.columns WHERE table_name = $1";
         let table_name = Self::table_name();
-        let params: Vec<&dyn chopin_pg::types::ToSql> = vec![&table_name];
-        let rows = executor.query(db_cols_query, &params)?;
+        let rows = match table_name.split_once('.') {
+            Some((schema, table)) => {
+                let params: Vec<&dyn chopin_pg::types::ToSql> = vec![&schema, &table];
+                executor.query(
+                    "SELECT column_name FROM information_schema.columns \
+                     WHERE table_schema = $1 AND table_name = $2",
+                    &params,
+                )?
+            }
+            None => {
+                let params: Vec<&dyn chopin_pg::types::ToSql> = vec![&table_name];
+                executor.query(
+                    "SELECT column_name FROM information_schema.columns \
+                     WHERE table_schema = current_schema() AND table_name = $1",
+                    &params,
+                )?
+            }
+        };
 
         let mut existing_cols = Vec::new();
         for row in rows {
@@ -233,11 +497,11 @@ pub trait Model: FromRow + Validate + Sized + Send + Sync {
 
         let definitions = Self::column_definitions();
         for (col_name, col_def) in definitions {
-            if !existing_cols.contains(&col_name.to_string()) {
+            if !existing_cols.iter().any(|c| c == col_name) {
                 let alter_stmt = format!(
                     "ALTER TABLE {} ADD COLUMN {} {}",
-                    Self::table_name(),
-                    col_name,
+                    quote_table(Self::table_name()),
+                    quote_ident(col_name),
                     col_def
                 );
                 executor.execute(&alter_stmt, &[])?;
@@ -255,9 +519,9 @@ pub trait Model: FromRow + Validate + Sized + Send + Sync {
             let create_idx = format!(
                 "CREATE {}INDEX IF NOT EXISTS {} ON {} ({})",
                 unique,
-                idx.name,
-                Self::table_name(),
-                idx.columns.join(", ")
+                quote_ident(idx.name),
+                quote_table(Self::table_name()),
+                quoted_list(idx.columns)
             );
             executor.execute(&create_idx, &[])?;
         }
@@ -265,57 +529,43 @@ pub trait Model: FromRow + Validate + Sized + Send + Sync {
         Ok(())
     }
 
-    /// Insert the model into the database. Retrieves generated columns.
+    /// Insert the model into the database. Generated columns are omitted and
+    /// read back via `RETURNING`.
     fn insert(&mut self, executor: &mut impl Executor) -> OrmResult<()> {
         self.validate_or_err()?;
-        let all_cols = Self::columns();
         let gen_cols = Self::generated_columns();
 
         let mut cols = Vec::new();
-        let values = self.get_values();
-        let mut final_values = Vec::new();
-
-        for (i, col) in all_cols.iter().enumerate() {
+        let mut values = Vec::new();
+        for (col, val) in Self::columns().iter().zip(self.get_values()) {
             if !gen_cols.contains(col) {
                 cols.push(*col);
-                final_values.push(values[i].clone());
+                values.push(val);
             }
         }
-
-        let bindings: Vec<String> = (1..=cols.len()).map(|i| format!("${}", i)).collect();
-        let returning = if gen_cols.is_empty() {
-            "".to_string()
-        } else {
-            format!(" RETURNING {}", gen_cols.join(", "))
-        };
 
         let query = format!(
-            "INSERT INTO {} ({}) VALUES ({}){}",
-            Self::table_name(),
-            cols.join(", "),
-            bindings.join(", "),
-            returning
+            "{}{}",
+            insert_prefix(Self::table_name(), &cols),
+            returning_clause(gen_cols)
         );
-
-        let params: Vec<&dyn chopin_pg::types::ToSql> =
-            final_values.iter().map(|v| v as _).collect();
-
-        if gen_cols.is_empty() {
-            executor.execute(&query, &params)?;
-        } else {
-            let rows = executor.query(&query, &params)?;
-            if let Some(row) = rows.first() {
-                let mut returned_vals = Vec::new();
-                for i in 0..gen_cols.len() {
-                    returned_vals.push(row.get(i)?);
-                }
-                self.set_generated_values(returned_vals)?;
-            }
-        }
-        Ok(())
+        execute_and_write_back(self, executor, &query, &values, gen_cols)
     }
 
-    /// Insert the model or update it if the primary key conflicts
+    /// Insert the model, or update the existing row with the same primary key.
+    ///
+    /// Semantics:
+    /// - If a **generated** primary-key column still holds `0` (or `NULL`),
+    ///   the row is new: it is inserted exactly like [`Model::insert`] and
+    ///   the database assigns the key (generated keys are never sent).
+    /// - Otherwise it runs `INSERT … ON CONFLICT (pk) DO UPDATE SET …` with
+    ///   the primary key included, updating every non-key, non-generated
+    ///   column (`DO NOTHING` if there are none).
+    /// - Non-key generated columns are never written; their current values
+    ///   are read back via `RETURNING`.
+    ///
+    /// Note: upserting an explicit key that does not exist yet inserts it
+    /// as-is, without advancing the column's sequence.
     fn upsert(&mut self, executor: &mut impl Executor) -> OrmResult<()> {
         self.validate_or_err()?;
         let all_cols = Self::columns();
@@ -328,20 +578,29 @@ pub trait Model: FromRow + Validate + Sized + Send + Sync {
             ));
         }
 
-        let mut cols = Vec::new();
         let values = self.get_values();
-        let mut final_values = Vec::new();
-        let mut set_clauses = Vec::new();
-
-        for (i, col) in all_cols.iter().enumerate() {
-            cols.push(*col);
-            final_values.push(values[i].clone());
-            if !pk_cols.contains(col) {
-                set_clauses.push(format!("{0} = EXCLUDED.{0}", col));
-            }
+        let is_new = all_cols
+            .iter()
+            .zip(&values)
+            .any(|(c, v)| pk_cols.contains(c) && gen_cols.contains(c) && is_unassigned_key(v));
+        if is_new {
+            return self.insert(executor);
         }
 
-        let bindings: Vec<String> = (1..=cols.len()).map(|i| format!("${}", i)).collect();
+        let mut cols = Vec::new();
+        let mut final_values = Vec::new();
+        let mut set_clauses = Vec::new();
+        for (col, val) in all_cols.iter().zip(values) {
+            let is_pk = pk_cols.contains(col);
+            if !is_pk && gen_cols.contains(col) {
+                continue;
+            }
+            cols.push(*col);
+            final_values.push(val);
+            if !is_pk {
+                set_clauses.push(format!("{0} = EXCLUDED.{0}", quote_ident(col)));
+            }
+        }
 
         // EXCLUDED is a postgres keyword referring to the row proposed for insertion
         let on_conflict = if set_clauses.is_empty() {
@@ -350,38 +609,14 @@ pub trait Model: FromRow + Validate + Sized + Send + Sync {
             format!("DO UPDATE SET {}", set_clauses.join(", "))
         };
 
-        let returning = if gen_cols.is_empty() {
-            "".to_string()
-        } else {
-            format!(" RETURNING {}", gen_cols.join(", "))
-        };
-
         let query = format!(
-            "INSERT INTO {0} ({1}) VALUES ({2}) ON CONFLICT ({3}) {4}{5}",
-            Self::table_name(),
-            cols.join(", "),
-            bindings.join(", "),
-            pk_cols.join(", "),
+            "{} ON CONFLICT ({}) {}{}",
+            insert_prefix(Self::table_name(), &cols),
+            quoted_list(pk_cols),
             on_conflict,
-            returning
+            returning_clause(gen_cols)
         );
-
-        let params: Vec<&dyn chopin_pg::types::ToSql> =
-            final_values.iter().map(|v| v as _).collect();
-
-        if gen_cols.is_empty() {
-            executor.execute(&query, &params)?;
-        } else {
-            let rows = executor.query(&query, &params)?;
-            if let Some(row) = rows.first() {
-                let mut returned_vals = Vec::new();
-                for i in 0..gen_cols.len() {
-                    returned_vals.push(row.get(i)?);
-                }
-                self.set_generated_values(returned_vals)?;
-            }
-        }
-        Ok(())
+        execute_and_write_back(self, executor, &query, &final_values, gen_cols)
     }
 
     /// Partially update the model, persisting only the specified columns to the database.
@@ -396,13 +631,11 @@ pub trait Model: FromRow + Validate + Sized + Send + Sync {
 
         let mut set_clauses = Vec::new();
         let mut query_values = Vec::new();
-        let mut param_idx = 1;
 
         for col in update_columns {
             if let Some(pos) = all_columns.iter().position(|c| c == col) {
-                set_clauses.push(format!("{} = ${}", col, param_idx));
                 query_values.push(all_values[pos].clone());
-                param_idx += 1;
+                set_clauses.push(format!("{} = ${}", quote_ident(col), query_values.len()));
             } else {
                 return Err(OrmError::ModelError(format!("Column not found: {}", col)));
             }
@@ -414,25 +647,19 @@ pub trait Model: FromRow + Validate + Sized + Send + Sync {
             ));
         }
 
-        // Add primary key to WHERE clause
         let pk_cols = Self::primary_key_columns();
-        let pk_vals = self.primary_key_values();
-
-        let mut where_clauses = Vec::new();
-        for (i, pk_col) in pk_cols.iter().enumerate() {
-            where_clauses.push(format!("{} = ${}", pk_col, param_idx));
-            query_values.push(pk_vals[i].clone());
-            param_idx += 1;
-        }
+        let where_clause = pk_where(pk_cols, query_values.len() + 1);
+        query_values.extend(self.primary_key_values());
 
         let query = format!(
             "UPDATE {} SET {} WHERE {} RETURNING {}",
-            Self::table_name(),
+            quote_table(Self::table_name()),
             set_clauses.join(", "),
-            where_clauses.join(" AND "),
-            Self::columns().join(", ")
+            where_clause,
+            Self::select_clause()
         );
 
+        debug_check_placeholders(&query, query_values.len());
         let params_ref: Vec<&dyn chopin_pg::types::ToSql> =
             query_values.iter().map(|v| v as _).collect();
         let rows = executor.query(&query, &params_ref)?;
@@ -459,15 +686,12 @@ pub trait Model: FromRow + Validate + Sized + Send + Sync {
         }
 
         let mut set_clauses = Vec::new();
-        let mut param_idx = 1;
-        let values = self.get_values();
         let mut query_values = Vec::new();
 
-        for (i, col) in cols.iter().enumerate() {
+        for (col, val) in cols.iter().zip(self.get_values()) {
             if !pk_cols.contains(col) {
-                set_clauses.push(format!("{} = ${}", col, param_idx));
-                query_values.push(values[i].clone());
-                param_idx += 1;
+                query_values.push(val);
+                set_clauses.push(format!("{} = ${}", quote_ident(col), query_values.len()));
             }
         }
 
@@ -475,21 +699,17 @@ pub trait Model: FromRow + Validate + Sized + Send + Sync {
             return Ok(()); // Nothing to update
         }
 
-        let mut where_clauses = Vec::new();
-        let pk_values = self.primary_key_values();
-        for (i, pk_col) in pk_cols.iter().enumerate() {
-            where_clauses.push(format!("{} = ${}", pk_col, param_idx));
-            query_values.push(pk_values[i].clone());
-            param_idx += 1;
-        }
+        let where_clause = pk_where(pk_cols, query_values.len() + 1);
+        query_values.extend(self.primary_key_values());
 
         let query = format!(
             "UPDATE {} SET {} WHERE {}",
-            Self::table_name(),
+            quote_table(Self::table_name()),
             set_clauses.join(", "),
-            where_clauses.join(" AND ")
+            where_clause
         );
 
+        debug_check_placeholders(&query, query_values.len());
         let params: Vec<&dyn chopin_pg::types::ToSql> =
             query_values.iter().map(|v| v as _).collect();
         executor.execute(&query, &params)?;
@@ -505,18 +725,14 @@ pub trait Model: FromRow + Validate + Sized + Send + Sync {
             ));
         }
 
-        let mut where_clauses = Vec::new();
-        for (idx, pk_col) in (1..).zip(pk_cols.iter()) {
-            where_clauses.push(format!("{} = ${}", pk_col, idx));
-        }
-
         let query = format!(
             "DELETE FROM {} WHERE {}",
-            Self::table_name(),
-            where_clauses.join(" AND ")
+            quote_table(Self::table_name()),
+            pk_where(pk_cols, 1)
         );
 
         let pk_values = self.primary_key_values();
+        debug_check_placeholders(&query, pk_values.len());
         let params: Vec<&dyn chopin_pg::types::ToSql> = pk_values.iter().map(|v| v as _).collect();
 
         executor.execute(&query, &params)?;
@@ -548,7 +764,8 @@ pub trait ExtractValue: Sized {
 impl ExtractValue for String {
     fn from_pg_value(val: PgValue) -> OrmResult<Self> {
         match val {
-            PgValue::Text(s) => Ok(s),
+            PgValue::Text(s) | PgValue::Range(s) => Ok(s),
+            PgValue::Oid(o) => Ok(o.to_string()),
             _ => Err(OrmError::Extraction("Expected Text".into())),
         }
     }
@@ -559,6 +776,9 @@ impl ExtractValue for i32 {
         match val {
             PgValue::Int4(v) => Ok(v),
             PgValue::Int2(v) => Ok(v as i32),
+            PgValue::Oid(o) => {
+                i32::try_from(o).map_err(|_| OrmError::Extraction("OID exceeds i32".into()))
+            }
             PgValue::Text(s) => s
                 .parse()
                 .map_err(|_| OrmError::Extraction("Not an i32".into())),
@@ -573,6 +793,7 @@ impl ExtractValue for i64 {
             PgValue::Int8(v) => Ok(v),
             PgValue::Int4(v) => Ok(v as i64),
             PgValue::Int2(v) => Ok(v as i64),
+            PgValue::Oid(o) => Ok(i64::from(o)),
             PgValue::Text(s) => s
                 .parse()
                 .map_err(|_| OrmError::Extraction("Not an i64".into())),
@@ -731,15 +952,46 @@ impl ExtractValue for rust_decimal::Decimal {
     }
 }
 
+// ─── Types decoded by chopin-pg's FromSql ─────────────────────────────────────
+
+macro_rules! extract_via_from_sql {
+    ($($t:ty),* $(,)?) => {
+        $(
+            impl ExtractValue for $t {
+                fn from_pg_value(val: PgValue) -> OrmResult<Self> {
+                    <$t as chopin_pg::types::FromSql>::from_sql(&val)
+                        .map_err(|e| OrmError::Extraction(e.to_string()))
+                }
+            }
+        )*
+    };
+}
+
+extract_via_from_sql!(
+    i16,
+    Vec<u8>,
+    Vec<i16>,
+    Vec<i32>,
+    Vec<i64>,
+    Vec<f32>,
+    Vec<f64>,
+    Vec<bool>,
+    Vec<String>,
+    std::net::IpAddr,
+    std::net::Ipv4Addr,
+    std::net::Ipv6Addr,
+);
+
 pub trait HasForeignKey<M: Model> {
-    /// Returns the table name of the child and a list of (child_column, parent_column) mappings.
+    /// Returns the (unquoted) table name of the child and a list of
+    /// `(child_column, parent_column)` mappings.
     fn foreign_key_info() -> (&'static str, Vec<(&'static str, &'static str)>);
 }
 
 /// Marker trait for models with a `deleted_at` timestamp column.
 ///
 /// When implemented, `QueryBuilder` can automatically scope queries to exclude
-/// soft-deleted rows (via `with_soft_delete_scope()`), and the model gains
+/// soft-deleted rows (via `find_active()`), and the model gains
 /// `soft_delete()` and `restore()` helpers.
 pub trait SoftDelete: Model {
     /// The column name used for soft-delete timestamps (default: `"deleted_at"`).
@@ -749,22 +1001,15 @@ pub trait SoftDelete: Model {
 
     /// Soft-delete this model by setting `deleted_at = NOW()`.
     fn soft_delete(&self, executor: &mut impl Executor) -> OrmResult<()> {
-        let pk_cols = Self::primary_key_columns();
-        let pk_vals = self.primary_key_values();
-
-        let mut where_clauses = Vec::new();
-        // Parameter $1 is reserved for the SET clause (not needed for NOW()).
-        for (i, pk_col) in pk_cols.iter().enumerate() {
-            where_clauses.push(format!("{} = ${}", pk_col, i + 1));
-        }
-
         let query = format!(
             "UPDATE {} SET {} = NOW() WHERE {}",
-            Self::table_name(),
-            Self::deleted_at_column(),
-            where_clauses.join(" AND ")
+            quote_table(Self::table_name()),
+            quote_ident(Self::deleted_at_column()),
+            pk_where(Self::primary_key_columns(), 1)
         );
 
+        let pk_vals = self.primary_key_values();
+        debug_check_placeholders(&query, pk_vals.len());
         let params: Vec<&dyn chopin_pg::types::ToSql> = pk_vals.iter().map(|v| v as _).collect();
         executor.execute(&query, &params)?;
         Ok(())
@@ -772,21 +1017,15 @@ pub trait SoftDelete: Model {
 
     /// Restore a soft-deleted model by setting `deleted_at = NULL`.
     fn restore(&self, executor: &mut impl Executor) -> OrmResult<()> {
-        let pk_cols = Self::primary_key_columns();
-        let pk_vals = self.primary_key_values();
-
-        let mut where_clauses = Vec::new();
-        for (i, pk_col) in pk_cols.iter().enumerate() {
-            where_clauses.push(format!("{} = ${}", pk_col, i + 1));
-        }
-
         let query = format!(
             "UPDATE {} SET {} = NULL WHERE {}",
-            Self::table_name(),
-            Self::deleted_at_column(),
-            where_clauses.join(" AND ")
+            quote_table(Self::table_name()),
+            quote_ident(Self::deleted_at_column()),
+            pk_where(Self::primary_key_columns(), 1)
         );
 
+        let pk_vals = self.primary_key_values();
+        debug_check_placeholders(&query, pk_vals.len());
         let params: Vec<&dyn chopin_pg::types::ToSql> = pk_vals.iter().map(|v| v as _).collect();
         executor.execute(&query, &params)?;
         Ok(())
@@ -795,7 +1034,10 @@ pub trait SoftDelete: Model {
     /// Returns a QueryBuilder pre-scoped to exclude soft-deleted rows.
     fn find_active() -> QueryBuilder<Self> {
         QueryBuilder::new().filter(Condition::new(
-            format!("{} IS NULL", Self::deleted_at_column()),
+            format!(
+                "{} IS NULL",
+                quote_qualified(Self::table_name(), Self::deleted_at_column())
+            ),
             vec![],
         ))
     }
@@ -808,7 +1050,10 @@ pub trait SoftDelete: Model {
     /// Returns a QueryBuilder scoped to only soft-deleted rows.
     fn find_only_trashed() -> QueryBuilder<Self> {
         QueryBuilder::new().filter(Condition::new(
-            format!("{} IS NOT NULL", Self::deleted_at_column()),
+            format!(
+                "{} IS NOT NULL",
+                quote_qualified(Self::table_name(), Self::deleted_at_column())
+            ),
             vec![],
         ))
     }
@@ -834,45 +1079,43 @@ pub fn batch_insert<M: Model>(models: &mut [M], executor: &mut impl Executor) ->
         .filter(|c| !gen_cols.contains(c))
         .collect();
 
+    // `DEFAULT VALUES` cannot insert several rows at once.
+    if insert_cols.is_empty() {
+        for model in models.iter_mut() {
+            model.insert(executor)?;
+        }
+        return Ok(());
+    }
+
     let cols_per_row = insert_cols.len();
 
     // Collect all values in row-major order.
     let mut all_values: Vec<PgValue> = Vec::with_capacity(models.len() * cols_per_row);
     let mut value_groups: Vec<String> = Vec::with_capacity(models.len());
-    let mut idx = 1usize;
 
     for model in models.iter() {
-        let values = model.get_values();
-        let placeholders: Vec<String> = (0..cols_per_row)
-            .map(|_| {
-                let s = format!("${}", idx);
-                idx += 1;
-                s
-            })
+        model.validate_or_err()?;
+        let placeholders: Vec<String> = (1..=cols_per_row)
+            .map(|i| format!("${}", all_values.len() + i))
             .collect();
         value_groups.push(format!("({})", placeholders.join(", ")));
 
-        for (i, col) in all_cols.iter().enumerate() {
+        for (col, val) in all_cols.iter().zip(model.get_values()) {
             if !gen_cols.contains(col) {
-                all_values.push(values[i].clone());
+                all_values.push(val);
             }
         }
     }
 
-    let returning = if gen_cols.is_empty() {
-        String::new()
-    } else {
-        format!(" RETURNING {}", gen_cols.join(", "))
-    };
-
     let query = format!(
         "INSERT INTO {} ({}) VALUES {}{}",
-        M::table_name(),
-        insert_cols.join(", "),
+        quote_table(M::table_name()),
+        quoted_list(&insert_cols),
         value_groups.join(", "),
-        returning
+        returning_clause(gen_cols)
     );
 
+    debug_check_placeholders(&query, all_values.len());
     let params: Vec<&dyn chopin_pg::types::ToSql> = all_values.iter().map(|v| v as _).collect();
 
     if gen_cols.is_empty() {
@@ -893,20 +1136,20 @@ pub fn batch_insert<M: Model>(models: &mut [M], executor: &mut impl Executor) ->
 
 /// A transparent middleware executor that intercepts queries and parameters.
 ///
-/// Under the `log` feature flag, this emits `tracing` debug logs containing executed SQL,
-/// elapsed execution time, and parameter payload metrics.
-pub struct LoggedExecutor<'a, E: Executor> {
+/// Under the `log` feature flag, this emits `log` debug records containing executed SQL,
+/// elapsed execution time, and parameter counts.
+pub struct LoggedExecutor<'a, E: Executor + ?Sized> {
     pub inner: &'a mut E,
 }
 
-impl<'a, E: Executor> LoggedExecutor<'a, E> {
+impl<'a, E: Executor + ?Sized> LoggedExecutor<'a, E> {
     /// Wraps an existing `Executor` (like `PgConnection` or `PgPool`) in logging telemetry.
     pub fn new(executor: &'a mut E) -> Self {
         Self { inner: executor }
     }
 }
 
-impl<'a, E: Executor> Executor for LoggedExecutor<'a, E> {
+impl<'a, E: Executor + ?Sized> Executor for LoggedExecutor<'a, E> {
     fn execute(&mut self, query: &str, params: &[&dyn chopin_pg::types::ToSql]) -> OrmResult<u64> {
         let start = std::time::Instant::now();
         let res = self.inner.execute(query, params);
@@ -942,11 +1185,38 @@ impl<'a, E: Executor> Executor for LoggedExecutor<'a, E> {
         let _ = elapsed;
         res
     }
+
+    fn with_session(
+        &mut self,
+        f: &mut dyn FnMut(&mut dyn Executor) -> OrmResult<()>,
+    ) -> OrmResult<()> {
+        self.inner
+            .with_session(&mut |session| f(&mut LoggedExecutor::new(session)))
+    }
+
+    fn in_transaction(&self) -> bool {
+        self.inner.in_transaction()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_extract_range_and_oid() {
+        assert_eq!(
+            String::from_pg_value(PgValue::Range("[1,5)".into())).unwrap(),
+            "[1,5)"
+        );
+        assert_eq!(String::from_pg_value(PgValue::Oid(42)).unwrap(), "42");
+        assert_eq!(i32::from_pg_value(PgValue::Oid(42)).unwrap(), 42);
+        assert!(i32::from_pg_value(PgValue::Oid(3_000_000_000)).is_err());
+        assert_eq!(
+            i64::from_pg_value(PgValue::Oid(3_000_000_000)).unwrap(),
+            3_000_000_000
+        );
+    }
 
     // ─── Minimal test model ──────────────────────────────────────────────────
 
@@ -980,7 +1250,7 @@ mod tests {
             &["id", "name"]
         }
         fn select_clause() -> &'static str {
-            "id, name"
+            "\"id\", \"name\""
         }
         fn primary_key_values(&self) -> Vec<PgValue> {
             vec![PgValue::Int4(self.id)]
@@ -1031,7 +1301,7 @@ mod tests {
             &["id", "name", "deleted_at"]
         }
         fn select_clause() -> &'static str {
-            "id, name, deleted_at"
+            "\"id\", \"name\", \"deleted_at\""
         }
         fn primary_key_values(&self) -> Vec<PgValue> {
             vec![PgValue::Int4(self.id)]
@@ -1054,31 +1324,49 @@ mod tests {
 
     // ─── Tests ───────────────────────────────────────────────────────────────
 
+    fn sql_of(qb: QueryBuilder<SoftItem>) -> String {
+        qb.build_query().unwrap().0
+    }
+
     #[test]
     fn test_soft_delete_find_active_scope() {
-        let qb = SoftItem::find_active();
-        let (sql, _) = qb.build_query();
         assert_eq!(
-            sql,
-            "SELECT id, name, deleted_at FROM soft_items WHERE deleted_at IS NULL"
+            sql_of(SoftItem::find_active()),
+            "SELECT \"id\", \"name\", \"deleted_at\" FROM \"soft_items\" WHERE \"soft_items\".\"deleted_at\" IS NULL"
         );
     }
 
     #[test]
     fn test_soft_delete_find_with_trashed() {
-        let qb = SoftItem::find_with_trashed();
-        let (sql, _) = qb.build_query();
-        assert_eq!(sql, "SELECT id, name, deleted_at FROM soft_items");
+        assert_eq!(
+            sql_of(SoftItem::find_with_trashed()),
+            "SELECT \"id\", \"name\", \"deleted_at\" FROM \"soft_items\""
+        );
     }
 
     #[test]
     fn test_soft_delete_find_only_trashed() {
-        let qb = SoftItem::find_only_trashed();
-        let (sql, _) = qb.build_query();
         assert_eq!(
-            sql,
-            "SELECT id, name, deleted_at FROM soft_items WHERE deleted_at IS NOT NULL"
+            sql_of(SoftItem::find_only_trashed()),
+            "SELECT \"id\", \"name\", \"deleted_at\" FROM \"soft_items\" WHERE \"soft_items\".\"deleted_at\" IS NOT NULL"
         );
+    }
+
+    #[test]
+    fn test_soft_delete_and_restore_sql() {
+        let mut mock = MockExecutor::new();
+        let item = SoftItem { id: 7 };
+        item.soft_delete(&mut mock).unwrap();
+        item.restore(&mut mock).unwrap();
+        assert_eq!(
+            mock.executed_queries[0].0,
+            "UPDATE \"soft_items\" SET \"deleted_at\" = NOW() WHERE \"id\" = $1"
+        );
+        assert_eq!(
+            mock.executed_queries[1].0,
+            "UPDATE \"soft_items\" SET \"deleted_at\" = NULL WHERE \"id\" = $1"
+        );
+        assert_eq!(mock.executed_params[1], vec![PgValue::Int4(7)]);
     }
 
     #[test]
@@ -1108,7 +1396,11 @@ mod tests {
         assert_eq!(mock.executed_queries.len(), 1);
         assert_eq!(
             mock.executed_queries[0].0,
-            "INSERT INTO items (name) VALUES ($1), ($2) RETURNING id"
+            "INSERT INTO \"items\" (\"name\") VALUES ($1), ($2) RETURNING \"id\""
+        );
+        assert_eq!(
+            mock.executed_params[0],
+            vec![PgValue::Text("a".into()), PgValue::Text("b".into())]
         );
     }
 
@@ -1118,5 +1410,125 @@ mod tests {
         let mut items: Vec<TestItem> = vec![];
         batch_insert(&mut items, &mut mock).unwrap();
         assert!(mock.executed_queries.is_empty());
+    }
+
+    #[test]
+    fn test_crud_sql_is_quoted() {
+        let mut mock = MockExecutor::new();
+        mock.push_result(vec![mock_row!("id" => 5)]);
+        let mut item = TestItem {
+            id: 0,
+            name: "n".into(),
+        };
+        item.insert(&mut mock).unwrap();
+        assert_eq!(item.id, 5);
+        item.update(&mut mock).unwrap();
+        item.delete(&mut mock).unwrap();
+        let q: Vec<&str> = mock
+            .executed_queries
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect();
+        assert_eq!(
+            q,
+            vec![
+                "INSERT INTO \"items\" (\"name\") VALUES ($1) RETURNING \"id\"",
+                "UPDATE \"items\" SET \"name\" = $1 WHERE \"id\" = $2",
+                "DELETE FROM \"items\" WHERE \"id\" = $1",
+            ]
+        );
+        assert_eq!(
+            mock.executed_params[1],
+            vec![PgValue::Text("n".into()), PgValue::Int4(5)]
+        );
+    }
+
+    #[test]
+    fn test_upsert_new_row_does_not_send_generated_pk() {
+        let mut mock = MockExecutor::new();
+        mock.push_result(vec![mock_row!("id" => 9)]);
+        let mut item = TestItem {
+            id: 0,
+            name: "new".into(),
+        };
+        item.upsert(&mut mock).unwrap();
+        assert_eq!(item.id, 9);
+        assert_eq!(
+            mock.executed_queries[0].0,
+            "INSERT INTO \"items\" (\"name\") VALUES ($1) RETURNING \"id\""
+        );
+    }
+
+    #[test]
+    fn test_upsert_existing_row_conflicts_on_pk() {
+        let mut mock = MockExecutor::new();
+        mock.push_result(vec![mock_row!("id" => 3)]);
+        let mut item = TestItem {
+            id: 3,
+            name: "old".into(),
+        };
+        item.upsert(&mut mock).unwrap();
+        assert_eq!(
+            mock.executed_queries[0].0,
+            "INSERT INTO \"items\" (\"id\", \"name\") VALUES ($1, $2) ON CONFLICT (\"id\") DO UPDATE SET \"name\" = EXCLUDED.\"name\" RETURNING \"id\""
+        );
+        assert_eq!(
+            mock.executed_params[0],
+            vec![PgValue::Int4(3), PgValue::Text("old".into())]
+        );
+    }
+
+    #[test]
+    fn test_update_columns_sql() {
+        let mut mock = MockExecutor::new();
+        mock.push_result(vec![mock_row!("id" => 3, "name" => "x")]);
+        let item = TestItem {
+            id: 3,
+            name: "x".into(),
+        };
+        item.update_columns(&mut mock, &["name"]).unwrap();
+        assert_eq!(
+            mock.executed_queries[0].0,
+            "UPDATE \"items\" SET \"name\" = $1 WHERE \"id\" = $2 RETURNING \"id\", \"name\""
+        );
+        assert!(item.update_columns(&mut mock, &["nope"]).is_err());
+    }
+
+    #[test]
+    fn test_with_session_default_runs_on_self() {
+        let mut mock = MockExecutor::new();
+        mock.with_session(&mut |s| {
+            s.execute("SELECT 1", &[])?;
+            Ok(())
+        })
+        .unwrap();
+        let mut logged = LoggedExecutor::new(&mut mock);
+        logged
+            .with_session(&mut |s| {
+                assert!(!s.in_transaction());
+                s.execute("SELECT 2", &[])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(mock.executed_queries.len(), 2);
+    }
+
+    #[test]
+    fn test_extract_value_extra_types() {
+        assert_eq!(i16::from_pg_value(PgValue::Int2(4)).unwrap(), 4);
+        assert_eq!(
+            Vec::<u8>::from_pg_value(PgValue::Bytes(vec![1, 2])).unwrap(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            Vec::<String>::from_pg_value(PgValue::Array(vec![PgValue::Text("a".into())])).unwrap(),
+            vec!["a".to_string()]
+        );
+        assert!(
+            Option::<Vec<u8>>::from_pg_value(PgValue::Null)
+                .unwrap()
+                .is_none()
+        );
+        assert!(i16::from_pg_value(PgValue::Bool(true)).is_err());
     }
 }

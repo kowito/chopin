@@ -48,8 +48,17 @@ use serde::Deserialize;
 /// struct JsonErrors;
 /// impl ErrorHandler for JsonErrors {
 ///     fn handle(&self, err: AuthError) -> Response {
-///         let body = format!(r#"{{"error":"{err}"}}");
-///         Response::json(401, &body)
+///         // Map to fixed messages: `err`'s text can echo attacker-controlled
+///         // token contents, so never interpolate it into the response.
+///         let (status, body): (u16, &'static [u8]) = match err {
+///             AuthError::Expired => (401, br#"{"error":"token_expired"}"#),
+///             AuthError::Revoked => (401, br#"{"error":"token_revoked"}"#),
+///             AuthError::InvalidToken(_) => (401, br#"{"error":"invalid_token"}"#),
+///             _ => (500, br#"{"error":"internal"}"#),
+///         };
+///         let mut res = Response::json_bytes(body);
+///         res.status = status;
+///         res
 ///     }
 /// }
 ///
@@ -73,6 +82,17 @@ impl ErrorHandler for DefaultErrorHandler {
 }
 
 static GLOBAL_ERROR_HANDLER: OnceLock<Box<dyn ErrorHandler>> = OnceLock::new();
+
+/// Extract the token from an `Authorization: Bearer <token>` header value.
+///
+/// The scheme is matched case-insensitively (RFC 7235 §2.1) and surrounding
+/// whitespace is ignored.  Returns `None` for other schemes or an empty token.
+pub fn bearer_token(header_value: &str) -> Option<&str> {
+    let (scheme, token) = header_value.trim().split_once([' ', '\t'])?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() && !token.contains(' '))
+        .then_some(token)
+}
 
 /// Register a custom [`ErrorHandler`] used by all [`Auth`] extractors.
 ///
@@ -155,7 +175,7 @@ where
         });
 
         let token = auth_header
-            .and_then(|v| v.strip_prefix("Bearer "))
+            .and_then(bearer_token)
             .ok_or_else(|| Response::new(401))?;
 
         let manager = GLOBAL_JWT_MANAGER

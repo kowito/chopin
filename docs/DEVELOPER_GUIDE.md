@@ -165,13 +165,14 @@ Inside any handler, call `chopin_pg::pool()` — no argument passing or `DB.with
 closures needed:
 
 ```rust
+use chopin_orm::{Model, builder::ColumnTrait}; // Product derives Model
 #[get("/products/:id")]
 fn show_product(ctx: Context) -> Response {
     let id: i32 = match ctx.param_parse("id") {
         Ok(v)  => v,
         Err(r) => return r,
     };
-    match Product::find_by_id(chopin_pg::pool(), id) {
+    match Product::find().filter(ProductColumn::id.eq(id)).one(chopin_pg::pool()) {
         Ok(Some(p)) => Response::json(&p),
         Ok(None)    => Response::new(404),
         Err(_)      => Response::new(500),
@@ -186,6 +187,7 @@ Declaring models and interacting with the database is completely type-safe with 
 For fine-grained control over updates, use `ActiveModel`. It tracks modified fields dynamically, ensuring only changed columns are sent to the database.
 
 ```rust
+use chopin_orm::{Model, builder::ColumnTrait}; // Product derives Model
 #[get("/products/:id")]
 fn update_price(ctx: Context) -> Response {
     let id: i32 = match ctx.param_parse("id") {
@@ -195,7 +197,7 @@ fn update_price(ctx: Context) -> Response {
     let pool = chopin_pg::pool();
 
     // 1. Fetch existing model
-    let product = match Product::find_by_id(pool, id) {
+    let product = match Product::find().filter(ProductColumn::id.eq(id)).one(pool) {
         Ok(Some(p)) => p,
         Ok(None)    => return Response::new(404),
         Err(_)      => return Response::new(500),

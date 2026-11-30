@@ -1,6 +1,6 @@
 //! Auto-generated OpenAPI 3.0 specification from registered routes.
 //!
-//! [`generate_spec()`] iterates all [`RouteDef`](crate::router::RouteDef) entries
+//! [`generate_spec()`] iterates all [`RouteDef`] entries
 //! registered via `inventory` and produces an OpenAPI 3.0.0 JSON value.
 //! [`Chopin::mount_all_routes`](crate::server::Chopin::mount_all_routes) automatically
 //! serves this at `GET /openapi.json`.

@@ -32,7 +32,11 @@ pub fn generate_openapi(project_dir: &Path) -> Result<()> {
                 if method_end <= method_start {
                     continue;
                 }
-                let method = &line[method_start..method_end];
+                // `#[get(..)]` or a path-qualified `#[chopin_core::get(..)]`.
+                let method = line[method_start..method_end]
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or_default();
 
                 // Extract path: "/path"
                 let path_start = method_end + 2; // after ("

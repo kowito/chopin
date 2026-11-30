@@ -130,17 +130,50 @@ fn get_database_url(project_dir: &Path) -> Result<String> {
 }
 
 /// Mask a database URL for safe display (hide password).
-fn mask_url(url: &str) -> String {
-    // postgres://user:password@host:port/db → postgres://user:***@host:port/db
-    if let Some(at) = url.find('@')
-        && let Some(colon) = url[..at].rfind(':')
-    {
-        let scheme_end = url.find("://").map(|i| i + 3).unwrap_or(0);
-        if colon > scheme_end {
-            return format!("{}***{}", &url[..colon + 1], &url[at..]);
+///
+/// `postgres://user:password@host:port/db` → `postgres://user:***@host:port/db`
+///
+/// The user-info part ends at the **last** `@` (the same rule `chopin-pg`
+/// uses to parse the URL), so a password containing a literal `@` is masked
+/// completely. A `password=` query parameter is masked as well.
+pub(crate) fn mask_url(url: &str) -> String {
+    let scheme_end = url.find("://").map(|i| i + 3).unwrap_or(0);
+    let (head, rest) = url.split_at(scheme_end);
+    let mut masked = match rest.rfind('@') {
+        Some(at) => {
+            let userinfo = &rest[..at];
+            match userinfo.find(':') {
+                Some(colon) => format!("{head}{}:***{}", &userinfo[..colon], &rest[at..]),
+                None => url.to_string(),
+            }
         }
+        None => url.to_string(),
+    };
+
+    if let Some(q) = masked.find('?') {
+        let query = masked[q + 1..]
+            .split('&')
+            .map(|param| match param.split_once('=') {
+                Some((key, _)) if key.eq_ignore_ascii_case("password") => format!("{key}=***"),
+                _ => param.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        masked.truncate(q + 1);
+        masked.push_str(&query);
     }
-    url.to_string()
+    masked
+}
+
+/// Does this `handlers.rs` line reach past the service layer?
+///
+/// Handlers may use their own app's request/response types
+/// (`use super::models::CreatePost;`), but must not talk to the database
+/// (`chopin_pg` / `chopin_orm`) or to the project-wide ORM models
+/// (`crate::models::…`) directly — that belongs in `services.rs`.
+fn handler_bypasses_services(line: &str) -> bool {
+    let code = line.split("//").next().unwrap_or("");
+    code.contains("chopin_pg") || code.contains("chopin_orm") || code.contains("crate::models")
 }
 
 fn check_handlers_models_isolation(project_dir: &Path) -> Result<(), String> {
@@ -159,12 +192,8 @@ fn check_handlers_models_isolation(project_dir: &Path) -> Result<(), String> {
         let content = std::fs::read_to_string(entry.path())
             .map_err(|e| format!("Failed to read {}: {}", entry.path().display(), e))?;
 
-        // Simple grep for models imports
         for (i, line) in content.lines().enumerate() {
-            if line.contains("::models::")
-                || line.contains(" models::")
-                || line.contains("crate::apps::") && line.contains("models")
-            {
+            if handler_bypasses_services(line) {
                 let rel_path = entry
                     .path()
                     .strip_prefix(project_dir)
@@ -185,7 +214,7 @@ fn check_handlers_models_isolation(project_dir: &Path) -> Result<(), String> {
             "{} Handler layer bypassing Service layer!\n",
             "⚠ Error:".bold().red()
         );
-        err_msg.push_str("  Handlers must NEVER touch models or database directly.\n  They must call a fn in `apps/*/services.rs`.\n\n");
+        err_msg.push_str("  Handlers must not access the database (chopin_pg / chopin_orm) or the\n  project-wide ORM models (crate::models) directly.\n  They must call a fn in `apps/*/services.rs`.\n\n");
         err_msg.push_str(&violations.join("\n"));
         return Err(err_msg);
     }
@@ -259,4 +288,82 @@ fn check_apps_isolation(project_dir: &Path) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_url_hides_password() {
+        assert_eq!(
+            mask_url("postgres://user:secret@localhost:5432/db"),
+            "postgres://user:***@localhost:5432/db"
+        );
+    }
+
+    #[test]
+    fn mask_url_hides_password_containing_at_sign() {
+        let masked = mask_url("postgres://user:p@ss@w0rd@db.example.com:5432/app");
+        assert_eq!(masked, "postgres://user:***@db.example.com:5432/app");
+        assert!(!masked.contains("ss"));
+        assert!(!masked.contains("w0rd"));
+    }
+
+    #[test]
+    fn mask_url_without_password_is_unchanged() {
+        assert_eq!(
+            mask_url("postgres://user@localhost/db"),
+            "postgres://user@localhost/db"
+        );
+        assert_eq!(
+            mask_url("postgres://localhost/db"),
+            "postgres://localhost/db"
+        );
+    }
+
+    #[test]
+    fn mask_url_hides_password_query_param() {
+        assert_eq!(
+            mask_url("postgres://localhost/db?user=u&password=s3cret&sslmode=require"),
+            "postgres://localhost/db?user=u&password=***&sslmode=require"
+        );
+    }
+
+    #[test]
+    fn handler_rule_allows_own_app_models_but_not_db_access() {
+        assert!(!handler_bypasses_services(
+            "use super::models::{CreatePost, UpdatePost};"
+        ));
+        assert!(!handler_bypasses_services("use super::services;"));
+        assert!(handler_bypasses_services("use chopin_orm::Model;"));
+        assert!(handler_bypasses_services(
+            "let rows = chopin_pg::pool().get()?;"
+        ));
+        assert!(handler_bypasses_services("use crate::models::user::User;"));
+        assert!(!handler_bypasses_services(
+            "// call services, never chopin_pg directly"
+        ));
+    }
+
+    #[test]
+    fn generated_code_passes_architecture_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::generate::generate_app(dir.path(), "widgets").unwrap();
+        crate::generate::generate_scaffold(
+            dir.path(),
+            "Post",
+            &["title:string".into(), "published:bool".into()],
+        )
+        .unwrap();
+        crate::generate::generate_auth(dir.path()).unwrap();
+        crate::generate::generate_handler(dir.path(), "widgets", "ping").unwrap();
+
+        if let Err(e) = check_handlers_models_isolation(dir.path()) {
+            panic!("generated handlers flagged:\n{e}");
+        }
+        if let Err(e) = check_apps_isolation(dir.path()) {
+            panic!("generated apps flagged:\n{e}");
+        }
+    }
 }

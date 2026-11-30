@@ -8,7 +8,6 @@
 use crate::jwt::HasJti;
 use crate::middleware::{Role, RoleCheck, ScopeCheck};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn now_secs() -> u64 {
@@ -18,12 +17,13 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Generate a unique JWT ID combining the current Unix timestamp and a
-/// per-process monotonic counter — no external dependencies required.
+/// Generate a JWT ID: 128 random bits from the OS CSPRNG, hex-encoded.
+///
+/// (A timestamp + per-process counter collided across instances and
+/// restarts — with a shared blacklist, revoking one user's token revoked
+/// another's — and was predictable.)
 fn new_jti() -> String {
-    static CTR: AtomicU64 = AtomicU64::new(0);
-    let n = CTR.fetch_add(1, Ordering::Relaxed);
-    format!("{:x}-{:x}", now_secs(), n)
+    crate::crypto::random_hex(16)
 }
 
 /// A ready-to-use generic JWT claims type.
@@ -105,6 +105,11 @@ impl<R> HasJti for StandardClaims<R> {
     #[inline]
     fn jti(&self) -> Option<&str> {
         Some(&self.jti)
+    }
+
+    #[inline]
+    fn exp(&self) -> Option<u64> {
+        Some(self.exp)
     }
 }
 

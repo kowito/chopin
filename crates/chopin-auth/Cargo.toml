@@ -14,3 +14,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 jsonwebtoken = "9.3.0"
 argon2 = { version = "0.5.3", features = ["std", "password-hash"] }
+
+[dev-dependencies]
+chopin-macros = { workspace = true }

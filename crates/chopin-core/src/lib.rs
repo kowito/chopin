@@ -131,13 +131,15 @@
 //! chopin-core = { version = "0.5.30", features = ["io-uring"] }
 //! ```
 
-// Use mimalloc as the global allocator for all binaries that link chopin-core.
-// mimalloc significantly outperforms the system allocator under high concurrency
-// due to its per-thread free-lists, low fragmentation, and cache-aware design.
-use mimalloc::MiMalloc;
-
+// Use mimalloc as the global allocator for binaries that link chopin-core
+// (feature `mimalloc`, on by default). mimalloc significantly outperforms the
+// system allocator under high concurrency due to its per-thread free-lists,
+// low fragmentation, and cache-aware design. A binary that defines its own
+// `#[global_allocator]` must disable it (`default-features = false`), since
+// only one global allocator may exist per binary.
+#[cfg(feature = "mimalloc")]
 #[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub mod bufpool;
 pub mod conn;

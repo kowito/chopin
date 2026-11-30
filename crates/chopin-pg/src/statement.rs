@@ -1,14 +1,98 @@
 //! Implicit statement caching with LRU eviction.
 //!
 //! Each connection maintains its own local cache — no synchronization needed.
-//! When the cache exceeds `max_capacity`, the least-recently-used entry is
-//! evicted and a Close message should be sent to the server.
+//! Entries are keyed by the **complete SQL text** together with the declared
+//! parameter type OIDs, and a lookup compares the whole key, so a statement
+//! can never be confused with another one (no hash-collision risk), and the
+//! same SQL bound with different parameter types gets its own prepared
+//! statement.  When the cache exceeds `max_capacity`, the least-recently-used
+//! entry is evicted and a Close message should be sent to the server.
 
 use crate::codec::ColumnDesc;
+use crate::protocol::FormatCode;
+use crate::types::has_binary_decoder;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
 
 /// Default maximum number of cached statements before LRU eviction kicks in.
 const DEFAULT_MAX_CAPACITY: usize = 256;
+
+/// FNV-1a: fast for the short-to-medium keys (SQL text) of the cache.  Only
+/// used to pick a bucket — keys are always compared in full.
+struct FnvHasher(u64);
+
+impl Default for FnvHasher {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for FnvHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+/// A prepared statement as the connection uses it: its server-side name,
+/// its result columns (each with the format it is requested in) and the
+/// matching result-format codes for Bind.  Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct PreparedStatement {
+    pub(crate) name: Arc<str>,
+    pub(crate) columns: Arc<Vec<ColumnDesc>>,
+    pub(crate) result_formats: Arc<[i16]>,
+}
+
+impl PreparedStatement {
+    /// Build from the RowDescription returned by Describe (empty for
+    /// NoData).  Each column whose type has a binary decoder is requested in
+    /// binary format, every other column in text format — so values of
+    /// types the driver cannot decode in binary (ranges, money, geometric
+    /// types, records, …) arrive as the server's text rendering.
+    pub(crate) fn new(name: Arc<str>, mut columns: Vec<ColumnDesc>) -> Self {
+        for col in &mut columns {
+            col.format_code = if has_binary_decoder(col.type_oid) {
+                FormatCode::Binary
+            } else {
+                FormatCode::Text
+            };
+        }
+        let all = |f: FormatCode| columns.iter().all(|c| c.format_code == f);
+        // One code applies to every column; otherwise one code per column.
+        let result_formats: Arc<[i16]> = if columns.is_empty() {
+            Arc::from(&[][..])
+        } else if all(FormatCode::Binary) {
+            Arc::from(&[1][..])
+        } else if all(FormatCode::Text) {
+            Arc::from(&[0][..])
+        } else {
+            columns.iter().map(|c| c.format_code as i16).collect()
+        };
+        Self {
+            name,
+            columns: Arc::new(columns),
+            result_formats,
+        }
+    }
+
+    /// The server-side statement name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The result columns (empty for a statement that returns no rows).
+    pub fn columns(&self) -> &[ColumnDesc] {
+        &self.columns
+    }
+}
 
 /// Statistics for the statement cache.
 #[derive(Debug, Clone, Default)]
@@ -25,26 +109,28 @@ pub struct CacheStats {
     pub capacity: usize,
 }
 
-/// A cached prepared statement with its row description.
+/// A cached prepared statement.
 #[derive(Debug, Clone)]
 pub struct CachedStatement {
-    /// The server-side statement name (e.g., "s0", "s1", ...).
-    pub name: String,
-    /// Number of parameter slots.
-    pub param_count: usize,
-    /// Cached RowDescription from the first execution (if available).
-    pub columns: Option<Vec<ColumnDesc>>,
+    stmt: PreparedStatement,
+    /// Declared parameter type OIDs (part of the cache key).
+    param_oids: Box<[u32]>,
     /// Monotonic access counter for LRU ordering.
     access_tick: u64,
 }
 
-/// Implicit statement cache: maps SQL text → CachedStatement.
+/// Implicit statement cache: maps (SQL text, parameter type OIDs) →
+/// prepared statement.
 ///
 /// This is local to each connection (worker-local), so no synchronization needed.
 /// Uses LRU eviction when the cache exceeds `max_capacity`.
 pub struct StatementCache {
-    cache: HashMap<u64, CachedStatement>,
-    counter: u32,
+    /// SQL text → the statements prepared for it, one per distinct list of
+    /// declared parameter types (almost always exactly one).
+    cache: HashMap<String, Vec<CachedStatement>, BuildHasherDefault<FnvHasher>>,
+    /// Total number of cached statements.
+    len: usize,
+    counter: u64,
     /// Monotonic tick counter — incremented on every access.
     tick: u64,
     /// Maximum number of entries before LRU eviction.
@@ -82,21 +168,14 @@ impl Default for StatementCache {
 
 impl StatementCache {
     pub fn new() -> Self {
-        Self {
-            cache: HashMap::with_capacity(DEFAULT_MAX_CAPACITY),
-            counter: 0,
-            tick: 0,
-            max_capacity: DEFAULT_MAX_CAPACITY,
-            hits: 0,
-            misses: 0,
-            evictions: 0,
-        }
+        Self::with_capacity(DEFAULT_MAX_CAPACITY)
     }
 
     /// Create a cache with a custom maximum capacity.
     pub fn with_capacity(max_capacity: usize) -> Self {
         Self {
-            cache: HashMap::with_capacity(max_capacity.min(256)),
+            cache: HashMap::with_capacity_and_hasher(max_capacity.min(256), Default::default()),
+            len: 0,
             counter: 0,
             tick: 0,
             max_capacity,
@@ -116,93 +195,173 @@ impl StatementCache {
         self.max_capacity
     }
 
-    /// Look up or create a statement for the given SQL.
-    /// Returns a Statement reference indicating whether it's new or cached.
-    pub fn get_or_create(&mut self, sql: &str) -> Statement {
-        let hash = Self::hash_sql(sql);
+    /// Look up the statement prepared for `sql` with the declared parameter
+    /// types `param_oids` (counting a cache hit or miss).  Allocation-free.
+    pub(crate) fn lookup(&mut self, sql: &str, param_oids: &[u32]) -> Option<PreparedStatement> {
         self.tick += 1;
-        let current_tick = self.tick;
-
-        if let Some(cached) = self.cache.get_mut(&hash) {
-            cached.access_tick = current_tick;
-            self.hits += 1;
-            Statement {
-                name: cached.name.clone(),
-                is_new: false,
-                columns: cached.columns.clone(),
+        let tick = self.tick;
+        let found = self
+            .cache
+            .get_mut(sql)
+            .and_then(|bucket| bucket.iter_mut().find(|e| *e.param_oids == *param_oids));
+        match found {
+            Some(entry) => {
+                entry.access_tick = tick;
+                self.hits += 1;
+                Some(entry.stmt.clone())
             }
-        } else {
-            self.misses += 1;
-            let name = format!("s{}", self.counter);
-            self.counter += 1;
-            Statement {
-                name,
-                is_new: true,
-                columns: None,
+            None => {
+                self.misses += 1;
+                None
             }
         }
     }
 
-    /// Cache a statement after successful Parse + Describe.
+    /// A fresh statement name, never handed out before by this cache.
+    pub(crate) fn next_name(&mut self) -> Arc<str> {
+        let name = format!("s{}", self.counter);
+        self.counter += 1;
+        Arc::from(name)
+    }
+
+    /// Cache `stmt` as the statement for (`sql`, `param_oids`), evicting the
+    /// least-recently-used entry when the cache is full.
+    ///
+    /// Returns the name of the statement that left the cache (the evicted
+    /// one, or a different statement previously cached under the same key),
+    /// which the caller must close on the server.
+    pub(crate) fn insert_prepared(
+        &mut self,
+        sql: &str,
+        param_oids: &[u32],
+        stmt: PreparedStatement,
+    ) -> Option<Arc<str>> {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(entry) = self
+            .cache
+            .get_mut(sql)
+            .and_then(|bucket| bucket.iter_mut().find(|e| *e.param_oids == *param_oids))
+        {
+            let old = std::mem::replace(&mut entry.stmt, stmt);
+            entry.access_tick = tick;
+            return (old.name != entry.stmt.name).then_some(old.name);
+        }
+
+        let evicted = if self.len >= self.max_capacity {
+            self.evict_lru()
+        } else {
+            None
+        };
+        let entry = CachedStatement {
+            stmt,
+            param_oids: param_oids.into(),
+            access_tick: tick,
+        };
+        match self.cache.get_mut(sql) {
+            Some(bucket) => bucket.push(entry),
+            None => {
+                self.cache.insert(sql.to_owned(), vec![entry]);
+            }
+        }
+        self.len += 1;
+        evicted
+    }
+
+    /// Look up or create a statement for the given SQL (without declared
+    /// parameter types).
+    /// Returns a Statement reference indicating whether it's new or cached.
+    pub fn get_or_create(&mut self, sql: &str) -> Statement {
+        match self.lookup(sql, &[]) {
+            Some(stmt) => Statement {
+                name: stmt.name.to_string(),
+                is_new: false,
+                columns: (!stmt.columns.is_empty()).then(|| stmt.columns.to_vec()),
+            },
+            None => Statement {
+                name: self.next_name().to_string(),
+                is_new: true,
+                columns: None,
+            },
+        }
+    }
+
+    /// Cache a statement (without declared parameter types) after
+    /// successful Parse + Describe.
     /// Returns an evicted statement name if the cache was full.
     pub fn insert(
         &mut self,
         sql: &str,
         name: String,
-        param_count: usize,
+        _param_count: usize,
         columns: Option<Vec<ColumnDesc>>,
     ) -> Option<EvictedStatement> {
-        let hash = Self::hash_sql(sql);
-        self.tick += 1;
-        let evicted = if self.cache.len() >= self.max_capacity && !self.cache.contains_key(&hash) {
-            self.evict_lru()
-        } else {
-            None
-        };
-
-        self.cache.insert(
-            hash,
-            CachedStatement {
-                name,
-                param_count,
-                columns,
-                access_tick: self.tick,
-            },
-        );
-        evicted
+        let stmt = PreparedStatement::new(Arc::from(name), columns.unwrap_or_default());
+        self.insert_prepared(sql, &[], stmt)
+            .map(|name| EvictedStatement {
+                name: name.to_string(),
+            })
     }
 
     /// Evict the least-recently-used entry. Returns its name for Close.
-    fn evict_lru(&mut self) -> Option<EvictedStatement> {
-        if self.cache.is_empty() {
-            return None;
-        }
-        let lru_key = *self
+    fn evict_lru(&mut self) -> Option<Arc<str>> {
+        let (sql, index) = self
             .cache
             .iter()
-            .min_by_key(|(_, v)| v.access_tick)
-            .map(|(k, _)| k)?;
-        let evicted = self.cache.remove(&lru_key)?;
+            .flat_map(|(sql, bucket)| {
+                bucket
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, e)| (e.access_tick, sql, i))
+            })
+            .min_by_key(|(tick, _, _)| *tick)
+            .map(|(_, sql, i)| (sql.clone(), i))?;
+        let removed = self.remove_at(&sql, index)?;
         self.evictions += 1;
-        Some(EvictedStatement { name: evicted.name })
+        Some(removed.stmt.name)
+    }
+
+    fn remove_at(&mut self, sql: &str, index: usize) -> Option<CachedStatement> {
+        let bucket = self.cache.get_mut(sql)?;
+        if index >= bucket.len() {
+            return None;
+        }
+        let removed = bucket.swap_remove(index);
+        if bucket.is_empty() {
+            self.cache.remove(sql);
+        }
+        self.len -= 1;
+        Some(removed)
+    }
+
+    /// Remove the entry for `sql` if it is cached under the server-side
+    /// name `name` (e.g. because the server reported it stale or missing).
+    /// Returns `true` if an entry was removed.
+    pub fn invalidate(&mut self, sql: &str, name: &str) -> bool {
+        let index = self
+            .cache
+            .get(sql)
+            .and_then(|bucket| bucket.iter().position(|e| &*e.stmt.name == name));
+        index.and_then(|i| self.remove_at(sql, i)).is_some()
     }
 
     /// Update the cached RowDescription for a statement.
     pub fn update_columns(&mut self, sql: &str, columns: Vec<ColumnDesc>) {
-        let hash = Self::hash_sql(sql);
-        if let Some(cached) = self.cache.get_mut(&hash) {
-            cached.columns = Some(columns);
+        if let Some(bucket) = self.cache.get_mut(sql) {
+            for entry in bucket {
+                entry.stmt = PreparedStatement::new(Arc::clone(&entry.stmt.name), columns.clone());
+            }
         }
     }
 
     /// Number of cached statements.
     pub fn len(&self) -> usize {
-        self.cache.len()
+        self.len
     }
 
     /// Whether the cache is empty.
     pub fn is_empty(&self) -> bool {
-        self.cache.is_empty()
+        self.len == 0
     }
 
     /// Clear all cached statements.
@@ -212,6 +371,7 @@ impl StatementCache {
     /// exist (e.g. when `DEALLOCATE ALL` hasn't been sent yet).
     pub fn clear(&mut self) {
         self.cache.clear();
+        self.len = 0;
         // Intentionally keep self.counter so new names don't collide with
         // stale server-side statements.
         self.tick = 0;
@@ -219,7 +379,11 @@ impl StatementCache {
 
     /// Return the names of all cached statements (for server-side Close).
     pub fn cached_names(&self) -> Vec<String> {
-        self.cache.values().map(|c| c.name.clone()).collect()
+        self.cache
+            .values()
+            .flatten()
+            .map(|c| c.stmt.name.to_string())
+            .collect()
     }
 
     /// Return cumulative cache statistics.
@@ -228,19 +392,9 @@ impl StatementCache {
             hits: self.hits,
             misses: self.misses,
             evictions: self.evictions,
-            size: self.cache.len(),
+            size: self.len,
             capacity: self.max_capacity,
         }
-    }
-
-    /// FNV-1a hash for SQL strings (fast, no allocations).
-    fn hash_sql(sql: &str) -> u64 {
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for byte in sql.bytes() {
-            hash ^= byte as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        hash
     }
 }
 
@@ -555,5 +709,107 @@ mod tests {
         cache.clear();
         assert!(cache.is_empty());
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn test_cache_invalidate_only_matching_name() {
+        let mut cache = StatementCache::new();
+        let first = cache.get_or_create("SELECT 1");
+        cache.insert("SELECT 1", first.name.clone(), 0, None);
+        // Wrong name (the entry was re-prepared meanwhile): kept.
+        assert!(!cache.invalidate("SELECT 1", "s9"));
+        assert!(!cache.invalidate("SELECT 2", &first.name));
+        assert_eq!(cache.len(), 1);
+        assert!(cache.invalidate("SELECT 1", &first.name));
+        assert!(cache.is_empty());
+        // The next lookup is a miss with a fresh name.
+        let stmt = cache.get_or_create("SELECT 1");
+        assert!(stmt.is_new);
+        assert_ne!(stmt.name, first.name);
+    }
+
+    // ─── Typed keys ───────────────────────────────────────────────────────────
+
+    fn col(type_oid: u32) -> ColumnDesc {
+        ColumnDesc {
+            name: "c".to_string(),
+            table_oid: 0,
+            col_attr: 0,
+            type_oid,
+            type_size: -1,
+            type_modifier: -1,
+            format_code: FormatCode::Text,
+        }
+    }
+
+    #[test]
+    fn test_param_types_are_part_of_the_key() {
+        let mut cache = StatementCache::new();
+        let sql = "SELECT $1::int8";
+        let a = PreparedStatement::new(cache.next_name(), vec![]);
+        let b = PreparedStatement::new(cache.next_name(), vec![]);
+        assert!(cache.insert_prepared(sql, &[23], a.clone()).is_none());
+        assert!(cache.insert_prepared(sql, &[20], b.clone()).is_none());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.lookup(sql, &[23]).unwrap().name, a.name);
+        assert_eq!(cache.lookup(sql, &[20]).unwrap().name, b.name);
+        assert!(cache.lookup(sql, &[]).is_none());
+        assert!(cache.lookup(sql, &[23, 23]).is_none());
+        // Replacing a key returns the displaced statement for closing.
+        let c = PreparedStatement::new(cache.next_name(), vec![]);
+        assert_eq!(cache.insert_prepared(sql, &[23], c.clone()), Some(a.name));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.invalidate(sql, &b.name));
+        assert!(cache.invalidate(sql, &c.name));
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn test_lookup_compares_the_full_sql_text() {
+        let mut cache = StatementCache::new();
+        let stmt = PreparedStatement::new(cache.next_name(), vec![]);
+        cache.insert_prepared("SELECT 1", &[], stmt);
+        assert!(cache.lookup("SELECT 1", &[]).is_some());
+        for other in ["SELECT 1 ", "select 1", "SELECT 2", ""] {
+            assert!(cache.lookup(other, &[]).is_none(), "{:?}", other);
+        }
+    }
+
+    #[test]
+    fn test_lru_eviction_across_variants() {
+        let mut cache = StatementCache::with_capacity(2);
+        let s0 = PreparedStatement::new(cache.next_name(), vec![]);
+        let s1 = PreparedStatement::new(cache.next_name(), vec![]);
+        let s2 = PreparedStatement::new(cache.next_name(), vec![]);
+        cache.insert_prepared("Q", &[23], s0.clone());
+        cache.insert_prepared("Q", &[20], s1);
+        cache.lookup("Q", &[23]);
+        assert_eq!(cache.insert_prepared("R", &[], s2), Some(Arc::from("s1")));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.lookup("Q", &[23]).unwrap().name, s0.name);
+    }
+
+    #[test]
+    fn test_result_formats_follow_binary_decoders() {
+        use crate::types::oid;
+        let none = PreparedStatement::new(Arc::from("s"), vec![]);
+        assert!(none.result_formats.is_empty());
+        let all_binary =
+            PreparedStatement::new(Arc::from("s"), vec![col(oid::INT4), col(oid::TEXT)]);
+        assert_eq!(&*all_binary.result_formats, &[1]);
+        assert!(
+            all_binary
+                .columns
+                .iter()
+                .all(|c| c.format_code == FormatCode::Binary)
+        );
+        let all_text = PreparedStatement::new(Arc::from("s"), vec![col(oid::INT4RANGE)]);
+        assert_eq!(&*all_text.result_formats, &[0]);
+        let mixed = PreparedStatement::new(
+            Arc::from("s"),
+            vec![col(oid::INT4), col(oid::DATERANGE), col(790 /* money */)],
+        );
+        assert_eq!(&*mixed.result_formats, &[1, 0, 0]);
+        assert_eq!(mixed.columns[1].format_code, FormatCode::Text);
     }
 }

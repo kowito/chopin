@@ -93,6 +93,14 @@ pub trait HasJti {
     fn jti(&self) -> Option<&str> {
         None
     }
+
+    /// Return the `exp` claim (Unix seconds), if the claims expose it.
+    ///
+    /// Used by [`JwtManager::consume_refresh`] to bound how long the
+    /// revocation entry is kept. Without it the entry is kept until removed.
+    fn exp(&self) -> Option<u64> {
+        None
+    }
 }
 
 // ─── JwtConfig ───────────────────────────────────────────────────────────────
@@ -100,10 +108,27 @@ pub trait HasJti {
 /// Low-level configuration for a [`JwtManager`].
 ///
 /// Prefer the constructor methods on [`JwtManager`] over constructing this directly.
+#[derive(Clone)]
 pub struct JwtConfig {
     pub decoding_key: DecodingKey,
     pub encoding_key: Option<EncodingKey>,
     pub validation: Validation,
+}
+
+/// Clock-skew leeway applied to `exp` / `nbf` by every built-in constructor.
+pub const DEFAULT_LEEWAY_SECS: u64 = 60;
+
+/// JWT header `typ` that marks refresh tokens (see [`JwtManager::encode_refresh`]).
+/// The header is covered by the signature, so it cannot be changed by a client.
+pub const REFRESH_TOKEN_TYP: &str = "refresh+jwt";
+
+/// Validation shared by all constructors: the given algorithm only, `exp`
+/// required, `nbf` checked, [`DEFAULT_LEEWAY_SECS`] of clock skew.
+pub(crate) fn default_validation(alg: Algorithm) -> Validation {
+    let mut v = Validation::new(alg);
+    v.leeway = DEFAULT_LEEWAY_SECS;
+    v.validate_nbf = true;
+    v
 }
 
 // ─── JwtManager ──────────────────────────────────────────────────────────────
@@ -129,8 +154,7 @@ pub struct JwtManager {
 impl JwtManager {
     /// Construct a manager using a shared HMAC-SHA256 secret (sign + verify).
     pub fn new(secret: &[u8]) -> Self {
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.leeway = 60; // 1 minute clock-skew leeway
+        let validation = default_validation(Algorithm::HS256);
         Self {
             config: Arc::new(JwtConfig {
                 decoding_key: DecodingKey::from_secret(secret),
@@ -143,8 +167,7 @@ impl JwtManager {
 
     /// Construct a verify-only manager (no signing key) for HMAC-SHA256.
     pub fn verify_only(secret: &[u8]) -> Self {
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.leeway = 60;
+        let validation = default_validation(Algorithm::HS256);
         Self {
             config: Arc::new(JwtConfig {
                 decoding_key: DecodingKey::from_secret(secret),
@@ -168,7 +191,7 @@ impl JwtManager {
             config: Arc::new(JwtConfig {
                 encoding_key: Some(encoding_key),
                 decoding_key,
-                validation: Validation::new(Algorithm::RS256),
+                validation: default_validation(Algorithm::RS256),
             }),
             blacklist: None,
         })
@@ -186,7 +209,7 @@ impl JwtManager {
             config: Arc::new(JwtConfig {
                 encoding_key: None,
                 decoding_key,
-                validation: Validation::new(Algorithm::RS256),
+                validation: default_validation(Algorithm::RS256),
             }),
             blacklist: None,
         })
@@ -205,7 +228,7 @@ impl JwtManager {
             config: Arc::new(JwtConfig {
                 encoding_key: Some(encoding_key),
                 decoding_key,
-                validation: Validation::new(Algorithm::ES256),
+                validation: default_validation(Algorithm::ES256),
             }),
             blacklist: None,
         })
@@ -223,7 +246,7 @@ impl JwtManager {
             config: Arc::new(JwtConfig {
                 encoding_key: None,
                 decoding_key,
-                validation: Validation::new(Algorithm::ES256),
+                validation: default_validation(Algorithm::ES256),
             }),
             blacklist: None,
         })
@@ -249,16 +272,102 @@ impl JwtManager {
         self
     }
 
-    /// Decode and verify a JWT, optionally checking revocation.
+    /// Require the `iss` claim to be one of `issuers`.
+    pub fn with_issuer(mut self, issuers: &[&str]) -> Self {
+        Arc::make_mut(&mut self.config)
+            .validation
+            .set_issuer(issuers);
+        self
+    }
+
+    /// Require the `aud` claim to contain one of `audiences`.
+    ///
+    /// Without this, tokens that carry an `aud` claim are rejected (as most
+    /// identity providers issue them, configure it when verifying their tokens).
+    pub fn with_audience(mut self, audiences: &[&str]) -> Self {
+        Arc::make_mut(&mut self.config)
+            .validation
+            .set_audience(audiences);
+        self
+    }
+
+    /// Override the clock-skew leeway for `exp`/`nbf` (default
+    /// [`DEFAULT_LEEWAY_SECS`]).  Keep it at or below the blacklist's
+    /// retention ([`crate::revocation::REVOCATION_RETENTION_SECS`]).
+    pub fn with_leeway(mut self, secs: u64) -> Self {
+        Arc::make_mut(&mut self.config).validation.leeway = secs;
+        self
+    }
+
+    /// Decode and verify an **access** token, checking revocation.
     ///
     /// If a [`TokenBlacklist`] is attached and `T::jti()` returns `Some(jti)`,
     /// the JTI is checked for revocation after the signature is verified.
+    /// Refresh tokens (issued by [`encode_refresh`](Self::encode_refresh) /
+    /// [`crate::token_pair`]) are rejected; use
+    /// [`decode_refresh`](Self::decode_refresh) for those.
     ///
     /// # Errors
     /// - [`AuthError::Expired`]      – the `exp` claim has passed.
     /// - [`AuthError::Revoked`]      – the JTI is on the blacklist.
-    /// - [`AuthError::InvalidToken`] – signature or format error.
+    /// - [`AuthError::InvalidToken`] – signature, format, `nbf`/`iss`/`aud`
+    ///   or token-type error.
     pub fn decode<T>(&self, token: &str) -> Result<T, AuthError>
+    where
+        T: for<'de> Deserialize<'de> + HasJti,
+    {
+        self.decode_typed(token, false)
+    }
+
+    /// Decode and verify a **refresh** token (one signed with
+    /// [`encode_refresh`](Self::encode_refresh)), checking revocation.
+    /// Access tokens are rejected.
+    pub fn decode_refresh<T>(&self, token: &str) -> Result<T, AuthError>
+    where
+        T: for<'de> Deserialize<'de> + HasJti,
+    {
+        self.decode_typed(token, true)
+    }
+
+    /// Decode a refresh token and revoke it in the same step, so it can be
+    /// used only once. Use this for refresh-token rotation.
+    ///
+    /// Of two concurrent calls with the same token exactly one succeeds; the
+    /// other gets [`AuthError::Revoked`]. Checking with
+    /// [`decode_refresh`](Self::decode_refresh) and revoking afterwards
+    /// leaves a window in which both requests are accepted.
+    ///
+    /// The entry is kept until [`HasJti::exp`] (plus
+    /// [`REVOCATION_RETENTION_SECS`](crate::revocation::REVOCATION_RETENTION_SECS)), or indefinitely if `exp()`
+    /// returns `None`.
+    ///
+    /// # Errors
+    /// As [`decode_refresh`](Self::decode_refresh), plus
+    /// [`AuthError::Revoked`] if another call consumed the token first, and
+    /// [`AuthError::InvalidToken`] if no blacklist is attached or the claims
+    /// carry no `jti`: such a token cannot be made single-use.
+    pub fn consume_refresh<T>(&self, token: &str) -> Result<T, AuthError>
+    where
+        T: for<'de> Deserialize<'de> + HasJti,
+    {
+        let claims: T = self.decode_typed(token, true)?;
+        let Some(bl) = &self.blacklist else {
+            return Err(AuthError::InvalidToken(
+                "consume_refresh requires a blacklist (JwtManager::with_blacklist)".into(),
+            ));
+        };
+        let Some(jti) = claims.jti() else {
+            return Err(AuthError::InvalidToken(
+                "refresh token has no jti; it cannot be made single-use".into(),
+            ));
+        };
+        if !bl.revoke_once(jti.to_owned(), claims.exp()) {
+            return Err(AuthError::Revoked);
+        }
+        Ok(claims)
+    }
+
+    fn decode_typed<T>(&self, token: &str, refresh: bool) -> Result<T, AuthError>
     where
         T: for<'de> Deserialize<'de> + HasJti,
     {
@@ -268,9 +377,23 @@ impl JwtManager {
                 _ => AuthError::InvalidToken(e.to_string()),
             })?;
 
+        let is_refresh = token_data.header.typ.as_deref() == Some(REFRESH_TOKEN_TYP);
+        if is_refresh != refresh {
+            return Err(AuthError::InvalidToken(
+                if refresh {
+                    "not a refresh token"
+                } else {
+                    "a refresh token cannot be used as an access token"
+                }
+                .into(),
+            ));
+        }
+
+        // The token has passed `exp` validation (with leeway), so any entry
+        // for its JTI means it was revoked — regardless of the entry's expiry.
         if let Some(bl) = &self.blacklist
             && let Some(jti) = token_data.claims.jti()
-            && bl.is_revoked(jti)
+            && bl.contains(jti)
         {
             return Err(AuthError::Revoked);
         }
@@ -278,18 +401,45 @@ impl JwtManager {
         Ok(token_data.claims)
     }
 
-    /// Sign a set of claims, returning a compact JWT string.
+    /// Sign a set of claims as an access token, returning a compact JWT.
+    ///
+    /// The header uses the manager's algorithm (HS256, RS256 or ES256).
     ///
     /// # Errors
     /// - [`AuthError::EncodingKeyMissing`] – no signing key is configured.
     /// - [`AuthError::Encode`]             – claims serialisation failed.
     pub fn encode<T: Serialize>(&self, claims: &T) -> Result<String, AuthError> {
+        self.encode_typed(claims, None)
+    }
+
+    /// Sign a set of claims as a **refresh** token.  Its header `typ` is
+    /// [`REFRESH_TOKEN_TYP`], so [`decode`](Self::decode) refuses it and only
+    /// [`decode_refresh`](Self::decode_refresh) accepts it.
+    pub fn encode_refresh<T: Serialize>(&self, claims: &T) -> Result<String, AuthError> {
+        self.encode_typed(claims, Some(REFRESH_TOKEN_TYP))
+    }
+
+    fn encode_typed<T: Serialize>(
+        &self,
+        claims: &T,
+        typ: Option<&str>,
+    ) -> Result<String, AuthError> {
         let key = self
             .config
             .encoding_key
             .as_ref()
             .ok_or(AuthError::EncodingKeyMissing)?;
-        encode(&Header::default(), claims, key).map_err(|e| AuthError::Encode(e.to_string()))
+        let alg = *self
+            .config
+            .validation
+            .algorithms
+            .first()
+            .ok_or_else(|| AuthError::Internal("no signing algorithm configured".into()))?;
+        let mut header = Header::new(alg);
+        if let Some(typ) = typ {
+            header.typ = Some(typ.to_string());
+        }
+        encode(&header, claims, key).map_err(|e| AuthError::Encode(e.to_string()))
     }
 }
 
@@ -428,6 +578,77 @@ mod tests {
             matches!(result, Err(AuthError::Revoked)),
             "revoked token should be rejected, got {result:?}"
         );
+    }
+
+    #[test]
+    fn test_consume_refresh_is_single_use() {
+        use crate::revocation::TokenBlacklist;
+        use crate::standard_claims::StandardClaims;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let blacklist = TokenBlacklist::new();
+        let mgr = JwtManager::new(b"s").with_blacklist(blacklist.clone());
+        let claims = StandardClaims::<()>::new("u", 3600, None, None);
+        let token = mgr.encode_refresh(&claims).unwrap();
+
+        // Access tokens are still refused.
+        let access = mgr.encode(&claims).unwrap();
+        assert!(matches!(
+            mgr.consume_refresh::<StandardClaims<()>>(&access),
+            Err(AuthError::InvalidToken(_))
+        ));
+
+        // Sixteen concurrent rotations of one token: exactly one wins.
+        let wins = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| match mgr.consume_refresh::<StandardClaims<()>>(&token) {
+                    Ok(_) => {
+                        wins.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(AuthError::Revoked) => {}
+                    Err(e) => panic!("unexpected error: {e:?}"),
+                });
+            }
+        });
+        assert_eq!(wins.load(Ordering::Relaxed), 1);
+        // The entry expires with the token, so cleanup can reclaim it.
+        assert!(blacklist.is_revoked(&claims.jti));
+        assert!(matches!(
+            mgr.decode_refresh::<StandardClaims<()>>(&token),
+            Err(AuthError::Revoked)
+        ));
+    }
+
+    #[test]
+    fn test_consume_refresh_needs_blacklist_and_jti() {
+        use crate::standard_claims::StandardClaims;
+
+        let mgr = JwtManager::new(b"s");
+        let claims = StandardClaims::<()>::new("u", 3600, None, None);
+        let token = mgr.encode_refresh(&claims).unwrap();
+        assert!(matches!(
+            mgr.consume_refresh::<StandardClaims<()>>(&token),
+            Err(AuthError::InvalidToken(_))
+        ));
+
+        #[derive(Serialize, Deserialize)]
+        struct NoJti {
+            sub: String,
+            exp: u64,
+        }
+        impl HasJti for NoJti {}
+        let mgr = mgr.with_blacklist(crate::revocation::TokenBlacklist::new());
+        let token = mgr
+            .encode_refresh(&NoJti {
+                sub: "u".into(),
+                exp: far_future_exp(),
+            })
+            .unwrap();
+        assert!(matches!(
+            mgr.consume_refresh::<NoJti>(&token),
+            Err(AuthError::InvalidToken(_))
+        ));
     }
 
     #[test]

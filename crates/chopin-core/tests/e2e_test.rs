@@ -544,13 +544,13 @@ fn test_404_unknown_path() {
 }
 
 #[test]
-fn test_404_wrong_method() {
+fn test_405_wrong_method() {
     ensure_server();
-    // /ping only has GET; POST must 404
+    // /ping only has GET: POST gets 405 Method Not Allowed (RFC 9110 §15.5.6)
     let r = once(
         b"POST /ping HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     );
-    assert_eq!(r.status, 404);
+    assert_eq!(r.status, 405);
 }
 
 #[test]
